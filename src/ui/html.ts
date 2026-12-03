@@ -66,7 +66,7 @@ export const UI_HTML = `<!doctype html>
           <button id="typeLocal" class="tab active">本地订阅</button>
           <button id="typeOnline" class="tab">在线订阅</button>
         </div>
-        <textarea id="srcText" class="textarea" placeholder="粘贴节点：vmess:// vless:// trojan:// ss:// hysteria2:// tuic:// anytls:// 或 base64"></textarea>
+        <textarea id="srcText" class="textarea" placeholder="粘贴节点：vmess:// vless:// trojan:// ss:// hysteria2:// tuic:// anytls://、base64 或 Clash YAML"></textarea>
         <input id="srcUrl" class="input hidden" placeholder="https://example.com/sub">
         <div class="row">
           <button id="srcCreate" class="primary">创建订阅</button>
@@ -89,13 +89,20 @@ export const UI_HTML = `<!doctype html>
       <section class="card">
         <h2 id="comboFormTitle">新建组合订阅</h2>
         <input id="comboName" class="input" placeholder="组合订阅名称">
-        <p class="picker-hint">从下方订阅中勾选需要的节点（可跨多个订阅）：</p>
+        <p class="picker-hint">从下方订阅中手动勾选节点（可跨多个订阅）：</p>
         <div class="picker-bar">
           <input id="pickerSearch" class="input" placeholder="搜索节点名称、地址或协议…">
           <button id="pickerExpandAll" class="sm">展开全部</button>
           <button id="pickerCollapseAll" class="sm">折叠全部</button>
         </div>
         <div id="comboPicker" class="picker"></div>
+        <div class="rules-box">
+          <div class="rules-head">
+            <span>动态筛选规则（可选，订阅源刷新后自动按规则匹配节点）</span>
+            <button type="button" id="addRuleBtn" class="sm">+ 添加筛选规则</button>
+          </div>
+          <div id="comboRulesBox"></div>
+        </div>
         <div id="comboMissingWarn" class="warn-box hidden">
           <span id="comboMissingText"></span>
           <button id="comboCleanMissing" class="sm">清理失效节点</button>
@@ -103,6 +110,10 @@ export const UI_HTML = `<!doctype html>
         <div class="row">
           <button id="comboCreate" class="primary">生成组合订阅</button>
           <button id="comboCancel" class="hidden">取消编辑</button>
+          <label class="check-inline">
+            <input id="comboDedupe" type="checkbox">
+            <span>按协议+地址+端口去重</span>
+          </label>
           <span id="comboSelCount" class="sel-count">已选 0</span>
           <span id="comboMsg" class="msg"></span>
         </div>
@@ -114,7 +125,7 @@ export const UI_HTML = `<!doctype html>
       </section>
     </div>
   </main>
-  <div class="foot">「订阅」用于录入/拉取节点；「组合订阅」从多个订阅中挑选节点组成新订阅，并生成对外访问链接。</div>
+  <div class="foot">「订阅」支持 URI/Base64/Clash YAML；「组合订阅」支持手动勾选 + 动态规则筛选，并一键生成多格式订阅链接与二维码。</div>
 </div>
 
 <!-- 修改密码弹窗 -->
@@ -173,6 +184,22 @@ export const UI_HTML = `<!doctype html>
   </div>
 </div>
 
+<!-- 二维码弹窗 -->
+<div id="qrModal" class="modal-mask hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="qrTitle">订阅二维码</h3>
+      <button type="button" id="qrClose" class="sm">关闭</button>
+    </div>
+    <div class="qr-wrap">
+      <img id="qrImg" class="qr-img" alt="订阅二维码">
+      <input id="qrUrl" class="link-input" readonly>
+      <button type="button" id="qrCopy" class="primary">复制此链接</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
 <script src="/app.js"></script>
 </body>
 </html>`;

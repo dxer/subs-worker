@@ -1,10 +1,11 @@
-export const UI_JS = `(function(){
+export const UI_CLIENT_JS = `(function(){
   var SRC_TYPE = 'local';
   var SOURCES = [];
   var SOURCE_NODES = {};
   var SOURCE_LOADING = {};
   var COMBOS = [];
   var SEL = {};
+  var RULES = [];
   var EXPANDED_GROUPS = {};
   var GROUP_LIMITS = {};
   var PICKER_QUERY = '';
@@ -15,6 +16,24 @@ export const UI_JS = `(function(){
   var CURRENT_TAB = 'subs';
   var CURRENT_USER = '';
   var PAGE_SIZE = 100;
+  var TOAST_TIMER = null;
+  var FORMAT_KEY = 'subs_link_format';
+  var LINK_TYPES = [
+    { key: 'base64', label: 'Base64' },
+    { key: 'clash', label: 'Clash' },
+    { key: 'clashProvider', label: 'Clash Provider' },
+    { key: 'singbox', label: 'sing-box' }
+  ];
+  var PREF_FORMAT = 'base64';
+  try {
+    var savedFmt = localStorage.getItem(FORMAT_KEY);
+    if(savedFmt && LINK_TYPES.some(function(t){ return t.key === savedFmt; })) PREF_FORMAT = savedFmt;
+  } catch(e) {}
+
+  function setPrefFormat(fmt){
+    PREF_FORMAT = fmt;
+    try { localStorage.setItem(FORMAT_KEY, fmt); } catch(e) {}
+  }
 
   function $(id){ return document.getElementById(id); }
   function el(tag, cls, text){
@@ -22,6 +41,15 @@ export const UI_JS = `(function(){
     if(cls) e.className = cls;
     if(text != null) e.textContent = text;
     return e;
+  }
+
+  function showToast(msg, type){
+    var box = $('toast');
+    if(!box) return;
+    box.textContent = msg;
+    box.className = 'toast' + (type ? (' ' + type) : '');
+    if(TOAST_TIMER) clearTimeout(TOAST_TIMER);
+    TOAST_TIMER = setTimeout(function(){ box.classList.add('hidden'); }, 2600);
   }
 
   function api(path, opts){
@@ -127,6 +155,7 @@ export const UI_JS = `(function(){
     if(t === 'combos'){
       prefetchNeededForPicker();
       renderPicker();
+      renderRules();
     }
   }
   $('navSubs').addEventListener('click', function(){ setTab('subs'); });
@@ -181,6 +210,7 @@ export const UI_JS = `(function(){
       resetSourceEdit();
       upsertSource(d);
       loadCombos();
+      showToast(editing ? '订阅已保存' : '订阅创建成功', 'ok');
     }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; });
   }
   $('srcCreate').addEventListener('click', createSource);
@@ -214,7 +244,7 @@ export const UI_JS = `(function(){
       head.appendChild(closeBtn);
       box.appendChild(head);
       if(errors.length){
-        box.appendChild(el('div', 'err-text', '忽略 ' + errors.length + ' 条无效行'));
+        box.appendChild(el('div', 'err-text', '忽略 ' + errors.length + ' 条无效项'));
       }
       var list = el('div', 'gnodes');
       var limit = Math.min(nodes.length, 30);
@@ -276,7 +306,7 @@ export const UI_JS = `(function(){
       SOURCES = list || [];
       $('srcCount').textContent = SOURCES.length;
       renderSources();
-      if(CURRENT_TAB === 'combos') renderPicker();
+      if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); }
     }).catch(function(e){
       var box = $('srcList'); box.innerHTML = '';
       box.appendChild(el('p', 'muted', e.message));
@@ -302,7 +332,7 @@ export const UI_JS = `(function(){
     if(i >= 0) SOURCES[i] = summary; else SOURCES.unshift(summary);
     $('srcCount').textContent = SOURCES.length;
     renderSources();
-    if(CURRENT_TAB === 'combos') renderPicker();
+    if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); }
   }
 
   function readonlyNode(n){
@@ -379,11 +409,8 @@ export const UI_JS = `(function(){
   function refreshSource(id, btn){
     if(btn){ btn.disabled = true; btn.textContent = '刷新中'; }
     api('/api/sources/' + id + '/refresh', { method: 'POST' })
-      .then(function(d){ upsertSource(d); loadCombos(); })
-      .catch(function(e){
-        alert(e.message);
-        loadSources();
-      })
+      .then(function(d){ upsertSource(d); loadCombos(); showToast('刷新成功', 'ok'); })
+      .catch(function(e){ showToast(e.message, 'err'); loadSources(); })
       .finally(function(){ if(btn){ btn.disabled = false; btn.textContent = '刷新'; } });
   }
 
@@ -395,9 +422,9 @@ export const UI_JS = `(function(){
         SOURCE_NODES = {};
         loadSources();
         loadCombos();
-        alert('刷新完成：成功 ' + d.refreshed + ' 个，失败 ' + d.failed + ' 个');
+        showToast('刷新完成：成功 ' + d.refreshed + ' 个，失败 ' + d.failed + ' 个', d.failed ? 'err' : 'ok');
       })
-      .catch(function(e){ alert(e.message); })
+      .catch(function(e){ showToast(e.message, 'err'); })
       .finally(function(){ btn.disabled = false; btn.textContent = '全部刷新在线订阅'; });
   });
 
@@ -410,16 +437,87 @@ export const UI_JS = `(function(){
         delete SEL[id];
         $('srcCount').textContent = SOURCES.length;
         renderSources();
-        if(CURRENT_TAB === 'combos') renderPicker();
+        if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); }
         loadCombos();
+        showToast('已删除订阅', 'ok');
       })
-      .catch(function(e){ alert(e.message); });
+      .catch(function(e){ showToast(e.message, 'err'); });
   }
 
-  /* ----------------------------- 组合选择器（按需加载 + 搜索 + 分页） ----------------------------- */
+  /* ----------------------------- 动态筛选规则 ----------------------------- */
+
+  $('addRuleBtn').addEventListener('click', function(){
+    RULES.push({ sourceId: '*', include: '', exclude: '', types: [] });
+    DIRTY_COMBO = true;
+    renderRules();
+  });
+
+  function renderRules(){
+    var box = $('comboRulesBox');
+    box.innerHTML = '';
+    if(!RULES.length){
+      box.appendChild(el('div', 'muted', '未添加规则（仅使用上方手动勾选，或点击右上角添加规则）'));
+      return;
+    }
+    RULES.forEach(function(rule, idx){
+      var row = el('div', 'rule-row');
+      var srcSel = document.createElement('select');
+      srcSel.className = 'select-sm';
+      var allOpt = document.createElement('option');
+      allOpt.value = '*';
+      allOpt.textContent = '全部订阅源';
+      srcSel.appendChild(allOpt);
+      SOURCES.forEach(function(s){
+        var o = document.createElement('option');
+        o.value = s.id;
+        o.textContent = s.name;
+        srcSel.appendChild(o);
+      });
+      srcSel.value = rule.sourceId || '*';
+      srcSel.addEventListener('change', function(){ rule.sourceId = srcSel.value; DIRTY_COMBO = true; });
+      row.appendChild(srcSel);
+
+      var inc = document.createElement('input');
+      inc.className = 'input';
+      inc.placeholder = '包含关键词（如 HK|香港）';
+      inc.value = rule.include || '';
+      inc.addEventListener('input', function(){ rule.include = inc.value; DIRTY_COMBO = true; });
+      row.appendChild(inc);
+
+      var exc = document.createElement('input');
+      exc.className = 'input';
+      exc.placeholder = '排除关键词（如 倍率|官网）';
+      exc.value = rule.exclude || '';
+      exc.addEventListener('input', function(){ rule.exclude = exc.value; DIRTY_COMBO = true; });
+      row.appendChild(exc);
+
+      var tp = document.createElement('input');
+      tp.className = 'input';
+      tp.placeholder = '协议过滤（如 hy2,vless 留空不限）';
+      tp.value = (rule.types || []).join(',');
+      tp.addEventListener('input', function(){
+        rule.types = tp.value.split(/[,，\s]+/).map(function(x){
+          var t = x.trim().toLowerCase();
+          return t === 'hy2' ? 'hysteria2' : t;
+        }).filter(Boolean);
+        DIRTY_COMBO = true;
+      });
+      row.appendChild(tp);
+
+      var del = el('button', 'sm danger', '移除');
+      del.addEventListener('click', function(){
+        RULES.splice(idx, 1);
+        DIRTY_COMBO = true;
+        renderRules();
+      });
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  }
+
+  /* ----------------------------- 组合选择器 ----------------------------- */
 
   function prefetchNeededForPicker(){
-    // 订阅数量不多时自动后台预加载前 8 个，大库则按需展开加载
     var toLoad = [];
     if(SOURCES.length <= 8){
       SOURCES.forEach(function(s){ if(!SOURCE_NODES[s.id]) toLoad.push(s.id); });
@@ -530,7 +628,7 @@ export const UI_JS = `(function(){
           renderPicker();
         };
         if(nodes) apply(nodes);
-        else ensureSourceNodes(s.id).then(apply).catch(function(e){ alert(e.message); });
+        else ensureSourceNodes(s.id).then(apply).catch(function(e){ showToast(e.message, 'err'); });
       });
       head.appendChild(all);
 
@@ -538,7 +636,7 @@ export const UI_JS = `(function(){
       gname.addEventListener('click', function(){
         EXPANDED_GROUPS[s.id] = !EXPANDED_GROUPS[s.id];
         if(EXPANDED_GROUPS[s.id] && !SOURCE_NODES[s.id]){
-          ensureSourceNodes(s.id).then(function(){ renderPicker(); }).catch(function(e){ alert(e.message); });
+          ensureSourceNodes(s.id).then(function(){ renderPicker(); }).catch(function(e){ showToast(e.message, 'err'); });
         }
         renderPicker();
       });
@@ -561,7 +659,7 @@ export const UI_JS = `(function(){
           renderPicker();
         };
         if(nodes) invert(nodes);
-        else ensureSourceNodes(s.id).then(invert).catch(function(e){ alert(e.message); });
+        else ensureSourceNodes(s.id).then(invert).catch(function(e){ showToast(e.message, 'err'); });
       });
       actions.appendChild(invBtn);
 
@@ -570,7 +668,7 @@ export const UI_JS = `(function(){
       togBtn.addEventListener('click', function(){
         EXPANDED_GROUPS[s.id] = !isExpanded;
         if(EXPANDED_GROUPS[s.id] && !SOURCE_NODES[s.id]){
-          ensureSourceNodes(s.id).then(function(){ renderPicker(); }).catch(function(e){ alert(e.message); });
+          ensureSourceNodes(s.id).then(function(){ renderPicker(); }).catch(function(e){ showToast(e.message, 'err'); });
         }
         renderPicker();
       });
@@ -638,6 +736,46 @@ export const UI_JS = `(function(){
   }
 
   $('comboName').addEventListener('input', function(){ DIRTY_COMBO = true; });
+  $('comboDedupe').addEventListener('change', function(){ DIRTY_COMBO = true; });
+
+  function makeLinkPicker(combo){
+    var wrap = el('div', 'link-row');
+    var sel = document.createElement('select');
+    sel.className = 'select-sm';
+    sel.title = '选择订阅格式';
+    LINK_TYPES.forEach(function(t){
+      var opt = document.createElement('option');
+      opt.value = t.key;
+      opt.textContent = t.label;
+      sel.appendChild(opt);
+    });
+    sel.value = PREF_FORMAT;
+    sel.addEventListener('change', function(){
+      setPrefFormat(sel.value);
+      document.querySelectorAll('.js-fmt-select').forEach(function(other){
+        if(other !== sel) other.value = PREF_FORMAT;
+      });
+    });
+    sel.classList.add('js-fmt-select');
+
+    var copyBtn = el('button', 'sm primary', '复制链接');
+    copyBtn.addEventListener('click', function(){
+      var link = (combo.links && combo.links[sel.value]) || (combo.links && combo.links.base64) || '';
+      if(link) copyText(link, copyBtn);
+    });
+
+    var qrBtn = el('button', 'sm', '二维码');
+    qrBtn.addEventListener('click', function(){
+      var link = (combo.links && combo.links[sel.value]) || (combo.links && combo.links.base64) || '';
+      var label = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : '';
+      if(link) openQrModal(combo.name + ' · ' + label, link);
+    });
+
+    wrap.appendChild(sel);
+    wrap.appendChild(copyBtn);
+    wrap.appendChild(qrBtn);
+    return wrap;
+  }
 
   function createCombo(){
     var items = [];
@@ -645,25 +783,31 @@ export const UI_JS = `(function(){
       var uris = Object.keys(SEL[sid]);
       if(uris.length) items.push({ sourceId: sid, uris: uris });
     });
-    if(!items.length){ alert('请至少勾选一个节点'); return; }
+    var rules = RULES.filter(function(r){ return Boolean(r.sourceId); });
+    if(!items.length && !rules.length){
+      showToast('请至少勾选一个节点或添加一条筛选规则', 'err');
+      return;
+    }
     var name = $('comboName').value.trim();
+    var dedupe = $('comboDedupe').checked;
     var msg = $('comboMsg');
     var editing = EDITING_ID;
     var path = editing ? ('/api/combos/' + editing) : '/api/combos';
     var method = editing ? 'PUT' : 'POST';
     msg.textContent = editing ? '保存中…' : '生成中…'; msg.className = 'msg';
-    api(path, { method: method, body: JSON.stringify({ name: name, items: items }) }).then(function(d){
+    api(path, {
+      method: method,
+      body: JSON.stringify({ name: name, items: items, rules: rules, dedupe: dedupe })
+    }).then(function(d){
       var box = $('comboNewLinks');
       box.innerHTML = '';
       box.appendChild(el('div', 'links-title', '组合订阅「' + d.name + '」' + (editing ? '已更新' : '已生成') + '（' + d.nodeCount + ' 个节点）'));
-      box.appendChild(linkRow('Base64', d.links.base64));
-      box.appendChild(linkRow('Clash', d.links.clash));
-      box.appendChild(linkRow('Provider', d.links.clashProvider));
-      box.appendChild(linkRow('sing-box', d.links.singbox));
+      box.appendChild(makeLinkPicker(d));
       resetComboEdit();
       msg.textContent = editing ? '已保存' : '已生成';
       msg.className = 'msg ok';
       syncCombo(d);
+      showToast(editing ? '组合订阅已更新' : '组合订阅已生成', 'ok');
     }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; });
   }
   $('comboCreate').addEventListener('click', createCombo);
@@ -673,12 +817,21 @@ export const UI_JS = `(function(){
     EDITING_ID = c.id;
     DIRTY_COMBO = false;
     $('comboName').value = c.name || '';
+    $('comboDedupe').checked = Boolean(c.dedupe);
     SEL = {};
     (c.items || []).forEach(function(it){
       if(!it || !it.sourceId || !it.uris || !it.uris.length) return;
       SEL[it.sourceId] = {};
       EXPANDED_GROUPS[it.sourceId] = true;
       it.uris.forEach(function(u){ SEL[it.sourceId][u] = true; });
+    });
+    RULES = (c.rules || []).map(function(r){
+      return {
+        sourceId: r.sourceId || '*',
+        include: r.include || '',
+        exclude: r.exclude || '',
+        types: (r.types || []).slice()
+      };
     });
     $('comboFormTitle').textContent = '编辑组合订阅';
     $('comboCreate').textContent = '保存修改';
@@ -687,6 +840,7 @@ export const UI_JS = `(function(){
     setTab('combos', true);
     prefetchNeededForPicker();
     renderPicker();
+    renderRules();
     if($('comboName') && $('comboName').scrollIntoView) $('comboName').scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
@@ -694,11 +848,14 @@ export const UI_JS = `(function(){
     EDITING_ID = null;
     DIRTY_COMBO = false;
     SEL = {};
+    RULES = [];
     $('comboName').value = '';
+    $('comboDedupe').checked = false;
     $('comboFormTitle').textContent = '新建组合订阅';
     $('comboCreate').textContent = '生成组合订阅';
     $('comboCancel').classList.add('hidden');
     renderPicker();
+    renderRules();
   }
 
   function loadCombos(){
@@ -712,9 +869,10 @@ export const UI_JS = `(function(){
     });
   }
 
-  function syncCombo(d){
+  function syncCombo(d, oldId){
+    var targetId = oldId || d.id;
     var i = -1;
-    for(var k = 0; k < COMBOS.length; k++){ if(COMBOS[k].id === d.id){ i = k; break; } }
+    for(var k = 0; k < COMBOS.length; k++){ if(COMBOS[k].id === targetId){ i = k; break; } }
     if(i >= 0) COMBOS[i] = d; else COMBOS.unshift(d);
     $('comboCount').textContent = COMBOS.length;
     renderCombos();
@@ -728,29 +886,87 @@ export const UI_JS = `(function(){
       var card = el('div', 'sub');
       var head = el('div', 'sub-head');
       head.appendChild(el('strong', null, c.name));
+      if(c.enabled === false) head.appendChild(el('span', 'badge err', '已暂停'));
+      if(c.rules && c.rules.length) head.appendChild(el('span', 'badge', '规则 ×' + c.rules.length));
+      if(c.missingCount > 0) head.appendChild(el('span', 'badge warn', '失效 ' + c.missingCount));
       head.appendChild(el('span', 'muted', c.nodeCount + ' 个节点 · ' + new Date(c.createdAt).toLocaleString('zh-CN')));
+
+      var picker = makeLinkPicker(c);
+      head.appendChild(picker);
+
+      var tog = el('button', 'sm', c.enabled === false ? '启用' : '暂停');
+      tog.addEventListener('click', function(){ toggleCombo(c); });
+      head.appendChild(tog);
+
+      var rot = el('button', 'sm', '重置链接');
+      rot.addEventListener('click', function(){
+        if(confirm('重置组合「' + c.name + '」的订阅链接？旧链接将立即失效')) rotateCombo(c.id);
+      });
+      head.appendChild(rot);
+
       var edit = el('button', 'sm', '编辑');
       edit.addEventListener('click', function(){ startEditCombo(c); });
       head.appendChild(edit);
+
       var del = el('button', 'sm danger', '删除');
       del.addEventListener('click', function(){ if(confirm('删除组合订阅「' + c.name + '」？链接会立即失效')) removeCombo(c.id); });
       head.appendChild(del);
+
       card.appendChild(head);
-      card.appendChild(linkRow('Base64', c.links.base64));
-      card.appendChild(linkRow('Clash', c.links.clash));
-      card.appendChild(linkRow('Provider', c.links.clashProvider));
-      card.appendChild(linkRow('sing-box', c.links.singbox));
       box.appendChild(card);
     });
   }
+
+  function toggleCombo(c){
+    api('/api/combos/' + c.id + '/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: c.enabled === false })
+    }).then(function(d){
+      syncCombo(d);
+      showToast(d.enabled ? '已启用订阅链接' : '已暂停订阅链接', 'ok');
+    }).catch(function(e){ showToast(e.message, 'err'); });
+  }
+
+  function rotateCombo(id){
+    api('/api/combos/' + id + '/rotate', { method: 'POST' })
+      .then(function(d){
+        syncCombo(d, id);
+        showToast('已生成新订阅链接，旧链接已失效', 'ok');
+      })
+      .catch(function(e){ showToast(e.message, 'err'); });
+  }
+
   function removeCombo(id){
     api('/api/combos/' + id, { method: 'DELETE' }).then(function(){
       if(EDITING_ID === id) resetComboEdit();
       COMBOS = COMBOS.filter(function(c){ return c.id !== id; });
       $('comboCount').textContent = COMBOS.length;
       renderCombos();
-    }).catch(function(e){ alert(e.message); });
+      showToast('已删除组合订阅', 'ok');
+    }).catch(function(e){ showToast(e.message, 'err'); });
   }
+
+  /* ----------------------------- 二维码弹窗 ----------------------------- */
+
+  function openQrModal(title, url){
+    try {
+      var svg = QR.toSvg(url, 220);
+      var bytes = new TextEncoder().encode(svg);
+      var bin = '';
+      for(var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      $('qrImg').src = 'data:image/svg+xml;base64,' + btoa(bin);
+      $('qrTitle').textContent = title || '订阅二维码';
+      $('qrUrl').value = url;
+      $('qrModal').classList.remove('hidden');
+    } catch(e) {
+      showToast((e && e.message) || '生成二维码失败', 'err');
+    }
+  }
+  $('qrClose').addEventListener('click', function(){ $('qrModal').classList.add('hidden'); });
+  $('qrCopy').addEventListener('click', function(){
+    var url = $('qrUrl').value;
+    if(url) copyText(url, $('qrCopy'));
+  });
 
   /* ----------------------------- 修改密码弹窗 ----------------------------- */
 
@@ -838,21 +1054,11 @@ export const UI_JS = `(function(){
     });
   });
 
-  function linkRow(label, url){
-    var row = el('div', 'link-row');
-    row.appendChild(el('span', 'link-label', label));
-    var input = document.createElement('input');
-    input.className = 'link-input';
-    input.value = url;
-    input.readOnly = true;
-    row.appendChild(input);
-    var btn = el('button', 'copy', '复制');
-    btn.addEventListener('click', function(){ copyText(url, btn); });
-    row.appendChild(btn);
-    return row;
-  }
   function copyText(text, btn){
-    function done(){ flash(btn, '已复制'); }
+    function done(){
+      flash(btn, '已复制');
+      showToast('链接已复制到剪贴板', 'ok');
+    }
     if(navigator.clipboard && navigator.clipboard.writeText){
       navigator.clipboard.writeText(text).then(done, function(){ fallbackCopy(text, done); });
     } else {

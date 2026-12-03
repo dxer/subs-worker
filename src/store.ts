@@ -1,4 +1,12 @@
-import type { BackupPayload, ComboRecord, Env, ProxyNode, SourceRecord, SubRecord } from "./types";
+import type {
+  BackupPayload,
+  ComboRecord,
+  ComboRule,
+  Env,
+  ProxyNode,
+  SourceRecord,
+  SubRecord,
+} from "./types";
 
 const SOURCE_PREFIX = "src:";
 const COMBO_PREFIX = "combo:";
@@ -129,24 +137,86 @@ export async function deleteCombo(env: Env, id: string): Promise<void> {
   await env.SUBS.delete(COMBO_PREFIX + id);
 }
 
+export async function rotateComboId(env: Env, oldId: string): Promise<ComboRecord | null> {
+  const old = await getCombo(env, oldId);
+  if (!old) return null;
+  const newId = randomId();
+  const next: ComboRecord = { ...old, id: newId, updatedAt: Date.now() };
+  await saveCombo(env, next);
+  const ids = await ensureIds(env, IDX_COMBOS, COMBO_PREFIX);
+  const replaced = ids.map((x) => (x === oldId ? newId : x));
+  if (!replaced.includes(newId)) replaced.unshift(newId);
+  await writeIds(env, IDX_COMBOS, replaced);
+  await deleteCombo(env, oldId);
+  return next;
+}
+
 export interface ResolvedCombo {
   nodes: ProxyNode[];
   missingCount: number;
 }
 
-/** 并行读取所需订阅源并解析组合节点（按 uri 匹配、去重），同时统计已失效选择数。 */
+function splitKeywords(pattern?: string): string[] {
+  if (!pattern) return [];
+  return pattern
+    .split("|")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function matchRuleNodes(nodes: ProxyNode[], rule: ComboRule): ProxyNode[] {
+  const inc = splitKeywords(rule.include);
+  const exc = splitKeywords(rule.exclude);
+  const types = rule.types && rule.types.length > 0 ? new Set(rule.types) : null;
+
+  return nodes.filter((n) => {
+    if (types && !types.has(n.type)) return false;
+    const hay = `${n.name} ${n.server}`.toLowerCase();
+    if (inc.length > 0 && !inc.some((kw) => hay.includes(kw))) return false;
+    if (exc.length > 0 && exc.some((kw) => hay.includes(kw))) return false;
+    return true;
+  });
+}
+
+/** 并行读取所需订阅源并解析组合节点（手动选择 + 动态规则 + 可选去重）。 */
 export async function resolveComboDetails(env: Env, combo: ComboRecord): Promise<ResolvedCombo> {
-  const uniqueIds = Array.from(new Set(combo.items.map((it) => it.sourceId).filter(Boolean)));
-  const fetched = await Promise.all(uniqueIds.map((id) => getSource(env, id)));
+  const rules = combo.rules || [];
+  const needAll = rules.some((r) => r.sourceId === "*");
   const sourceMap = new Map<string, SourceRecord>();
-  for (let i = 0; i < uniqueIds.length; i++) {
-    const src = fetched[i];
-    if (src) sourceMap.set(uniqueIds[i], src);
+  let allSources: SourceRecord[] = [];
+
+  if (needAll) {
+    allSources = await listSources(env);
+    for (const s of allSources) sourceMap.set(s.id, s);
+  } else {
+    const idSet = new Set<string>();
+    for (const it of combo.items) if (it.sourceId) idSet.add(it.sourceId);
+    for (const r of rules) if (r.sourceId && r.sourceId !== "*") idSet.add(r.sourceId);
+    const uniqueIds = Array.from(idSet);
+    const fetched = await Promise.all(uniqueIds.map((id) => getSource(env, id)));
+    for (let i = 0; i < uniqueIds.length; i++) {
+      const src = fetched[i];
+      if (src) sourceMap.set(uniqueIds[i], src);
+    }
+    allSources = Array.from(sourceMap.values());
   }
 
   const out: ProxyNode[] = [];
-  const seen = new Set<string>();
+  const seenUri = new Set<string>();
+  const seenEndpoint = new Set<string>();
+  const dedupeEndpoint = Boolean(combo.dedupe);
   let missingCount = 0;
+
+  const pushNode = (node: ProxyNode) => {
+    if (seenUri.has(node.uri)) return;
+    if (dedupeEndpoint) {
+      const ep = `${node.type}|${node.server.toLowerCase()}|${node.port}`;
+      if (seenEndpoint.has(ep)) return;
+      seenEndpoint.add(ep);
+    }
+    seenUri.add(node.uri);
+    out.push(node);
+  };
 
   for (const item of combo.items) {
     const source = sourceMap.get(item.sourceId);
@@ -160,14 +230,25 @@ export async function resolveComboDetails(env: Env, combo: ComboRecord): Promise
     }
     for (const uri of item.uris) {
       const node = byUri.get(uri);
-      if (!node) {
-        missingCount++;
-      } else if (!seen.has(node.uri)) {
-        seen.add(node.uri);
-        out.push(node);
+      if (!node) missingCount++;
+      else pushNode(node);
+    }
+  }
+
+  for (const rule of rules) {
+    const targets =
+      rule.sourceId === "*"
+        ? allSources
+        : sourceMap.has(rule.sourceId)
+          ? [sourceMap.get(rule.sourceId)!]
+          : [];
+    for (const src of targets) {
+      for (const node of matchRuleNodes(src.nodes, rule)) {
+        pushNode(node);
       }
     }
   }
+
   return { nodes: out, missingCount };
 }
 
@@ -176,16 +257,23 @@ export async function resolveComboNodes(env: Env, combo: ComboRecord): Promise<P
   return nodes;
 }
 
-/** 当订阅源变更或删除时，同步受影响组合的缓存 nodeCount。 */
-export async function refreshAffectedComboCounts(env: Env, sourceId: string): Promise<void> {
+/** 当订阅源变更或删除时，同步受影响组合的缓存 nodeCount 与 missingCount。 */
+export async function refreshAffectedComboCounts(env: Env, sourceId?: string): Promise<void> {
   const combos = await listCombos(env);
-  const affected = combos.filter((c) => c.items.some((it) => it.sourceId === sourceId));
+  const affected = sourceId
+    ? combos.filter(
+        (c) =>
+          c.items.some((it) => it.sourceId === sourceId) ||
+          (c.rules || []).some((r) => r.sourceId === sourceId || r.sourceId === "*")
+      )
+    : combos;
   if (affected.length === 0) return;
   await Promise.all(
     affected.map(async (c) => {
-      const { nodes } = await resolveComboDetails(env, c);
-      if (c.nodeCount !== nodes.length) {
+      const { nodes, missingCount } = await resolveComboDetails(env, c);
+      if (c.nodeCount !== nodes.length || c.missingCount !== missingCount) {
         c.nodeCount = nodes.length;
+        c.missingCount = missingCount;
         await saveCombo(env, c);
       }
     })

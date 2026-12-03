@@ -30,17 +30,20 @@ class MemoryKV {
   }
 }
 
-function makeEnv(extra: Partial<Env> = {}): Env & { kv: MemoryKV } {
+let nextTestIp = 1;
+function makeEnv(extra: Partial<Env> = {}): Env & { kv: MemoryKV; ip: string } {
   const kv = new MemoryKV();
+  const ip = `198.51.100.${(nextTestIp++ % 250) + 1}`;
   return {
     SUBS: kv as unknown as KVNamespace,
     kv,
+    ip,
     ...extra,
   };
 }
 
 async function req(
-  env: Env,
+  env: Env & { ip?: string },
   path: string,
   init: RequestInit & { cookie?: string; token?: string } = {}
 ): Promise<Response> {
@@ -48,7 +51,7 @@ async function req(
   if (init.cookie) headers.set("cookie", init.cookie);
   if (init.token) headers.set("authorization", `Bearer ${init.token}`);
   if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
-  headers.set("cf-connecting-ip", headers.get("cf-connecting-ip") || "198.51.100.10");
+  headers.set("cf-connecting-ip", headers.get("cf-connecting-ip") || env.ip || "198.51.100.10");
   const request = new Request(`https://subs.example.com${path}`, { ...init, headers });
   return worker.fetch(request, env);
 }
@@ -234,6 +237,7 @@ test("Sources, Combos, ETag, empty index stability, and Backup export/import", a
     method: "POST",
     body: JSON.stringify({ username: "admin", password: "password123" }),
   });
+  assert.equal(setupRes.status, 200);
   const { token } = (await setupRes.json()) as { token: string };
 
   // 创建本地订阅
@@ -344,6 +348,7 @@ test("500 internal error masking, /api/parse preview, and redirect SSRF protecti
     method: "POST",
     body: JSON.stringify({ username: "admin", password: "password123" }),
   });
+  assert.equal(setupRes.status, 200);
   const { token } = (await setupRes.json()) as { token: string };
 
   const parseRes = await req(env, "/api/parse", {
@@ -369,4 +374,161 @@ test("500 internal error masking, /api/parse preview, and redirect SSRF protecti
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Clash YAML input parsing supports block and flow syntax across protocols", () => {
+  const clashYaml = `
+port: 7890
+proxies:
+  - name: HK-VLESS
+    type: vless
+    server: hk.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    tls: true
+    servername: www.apple.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: pub123
+      short-id: abcd
+  - { name: "JP-Hy2", type: hysteria2, server: jp.example.com, port: 443, password: pw1, obfs: salamander, obfs-password: obf, sni: jp.example.com }
+  - name: SG-VMess
+    type: vmess
+    server: sg.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    alterId: 0
+    cipher: auto
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: sg.example.com
+proxy-groups:
+  - name: PROXY
+    type: select
+`;
+  const { nodes, errors } = parseContent(clashYaml);
+  assert.equal(errors.length, 0);
+  assert.equal(nodes.length, 3);
+  assert.deepEqual(
+    nodes.map((n) => [n.type, n.name]),
+    [
+      ["vless", "HK-VLESS"],
+      ["hysteria2", "JP-Hy2"],
+      ["vmess", "SG-VMess"],
+    ]
+  );
+  assert.equal(nodes[0].realityPublicKey, "pub123");
+  assert.equal(nodes[1].obfsPassword, "obf");
+  assert.equal(nodes[2].wsPath, "/ws");
+  assert.equal(nodes[2].wsHost, "sg.example.com");
+
+  // 合成的 URI 可以被重新解析且还原一致
+  const reparsed = parseContent(buildBase64(nodes));
+  assert.equal(reparsed.nodes.length, 3);
+});
+
+test("Combo dynamic rules, endpoint dedupe, toggle, and rotate link", async () => {
+  const env = makeEnv();
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  assert.equal(setupRes.status, 200);
+  const { token } = (await setupRes.json()) as { token: string };
+
+  // 创建包含重复 endpoint 及多个地区节点的订阅源
+  const sRes = await req(env, "/api/sources", {
+    method: "POST",
+    token,
+    body: JSON.stringify({
+      name: "Mix",
+      type: "local",
+      text: [
+        "trojan://p1@hk.example.com:443#香港-01",
+        "trojan://p2@hk.example.com:443#香港-01-备用",
+        "hy2://p3@jp.example.com:443#日本-Hy2",
+        "vless://44444444-4444-4444-4444-444444444444@us.example.com:443?security=tls#美国-过期提示",
+      ].join("\n"),
+    }),
+  });
+  assert.equal(sRes.status, 200);
+  const src = (await sRes.json()) as any;
+
+  // 创建纯规则组合：匹配 香港|日本，排除 过期，并开启按协议+地址+端口去重
+  const cRes = await req(env, "/api/combos", {
+    method: "POST",
+    token,
+    body: JSON.stringify({
+      name: "RuleCombo",
+      items: [],
+      dedupe: true,
+      rules: [{ sourceId: src.id, include: "香港|日本", exclude: "过期" }],
+    }),
+  });
+  assert.equal(cRes.status, 200);
+  const combo = (await cRes.json()) as any;
+  // 香港-01 与 香港-01-备用 同为 trojan|hk.example.com|443，去重后共 2 个节点
+  assert.equal(combo.nodeCount, 2);
+
+  // 暂停组合订阅 -> /sub/:id 返回 404
+  const togOff = await req(env, `/api/combos/${combo.id}/toggle`, {
+    method: "POST",
+    token,
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(togOff.status, 200);
+  assert.equal(((await togOff.json()) as any).enabled, false);
+  assert.equal((await req(env, `/sub/${combo.id}?target=base64`)).status, 404);
+
+  // 重新启用 -> /sub/:id 恢复 200
+  const togOn = await req(env, `/api/combos/${combo.id}/toggle`, {
+    method: "POST",
+    token,
+    body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(togOn.status, 200);
+  assert.equal((await req(env, `/sub/${combo.id}?target=base64`)).status, 200);
+
+  // 重置链接 -> 旧 ID 404，新 ID 200
+  const rotRes = await req(env, `/api/combos/${combo.id}/rotate`, { method: "POST", token });
+  assert.equal(rotRes.status, 200);
+  const rotated = (await rotRes.json()) as any;
+  assert.notEqual(rotated.id, combo.id);
+  assert.equal((await req(env, `/sub/${combo.id}?target=base64`)).status, 404);
+  assert.equal((await req(env, `/sub/${rotated.id}?target=base64`)).status, 200);
+});
+
+test("QR SVG generator produces valid matrix with finder patterns and /app.js compiles", async () => {
+  const env = makeEnv();
+  const jsRes = await req(env, "/app.js");
+  assert.equal(jsRes.status, 200);
+  const jsText = await jsRes.text();
+  // 校验生成的 /app.js 语法合法
+  assert.doesNotThrow(() => new Function(jsText));
+
+  // 运行 QR 生成器校验关键定位符矩阵
+  const { QR_JS } = await import("../src/ui/qr");
+  const getQr = new Function(`${QR_JS}; return QR;`);
+  const qr = getQr() as { encodeBytes: (s: string) => number[][]; toSvg: (s: string, px?: number) => string };
+  const mat = qr.encodeBytes("https://subs.example.com/sub/0123456789abcdef01234567?target=clash-provider");
+  const n = mat.length;
+  assert.ok(n >= 21);
+  // 左上角 7x7 定位符外框全为 1，中心 3x3 为 1
+  for (let i = 0; i < 7; i++) {
+    assert.equal(mat[0][i], 1);
+    assert.equal(mat[6][i], 1);
+    assert.equal(mat[i][0], 1);
+    assert.equal(mat[i][6], 1);
+  }
+  assert.equal(mat[1][1], 0);
+  assert.equal(mat[3][3], 1);
+  // 右上角与左下角定位符角点
+  assert.equal(mat[0][n - 1], 1);
+  assert.equal(mat[n - 1][0], 1);
+
+  const svg = qr.toSvg("https://subs.example.com/sub/abc", 200);
+  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
 });

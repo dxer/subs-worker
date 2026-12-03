@@ -1,4 +1,4 @@
-import type { ComboItem, ComboRecord, Env, ProxyNode, SourceRecord } from "./types";
+import type { ComboItem, ComboRecord, ComboRule, Env, ProxyNode, ProxyType, SourceRecord } from "./types";
 import { parseContent, parseUri } from "./parse";
 import { buildBase64, buildClash, buildClashProvider, buildSingbox } from "./generate";
 import {
@@ -17,7 +17,9 @@ import {
   refreshAffectedComboCounts,
   removeComboId,
   removeSourceId,
+  resolveComboDetails,
   resolveComboNodes,
+  rotateComboId,
   saveCombo,
   saveSource,
 } from "./store";
@@ -108,7 +110,10 @@ function detectTarget(ua: string): "clash" | "singbox" | "base64" {
 
 async function resolveSubNodes(env: Env, id: string): Promise<ProxyNode[] | null> {
   const combo = await getCombo(env, id);
-  if (combo) return resolveComboNodes(env, combo);
+  if (combo) {
+    if (combo.enabled === false) return null;
+    return resolveComboNodes(env, combo);
+  }
   const legacy = await getLegacySub(env, id);
   return legacy ? legacy.nodes : null;
 }
@@ -196,21 +201,63 @@ function sourceDetail(s: SourceRecord) {
 
 async function comboSummary(env: Env, combo: ComboRecord, origin: string) {
   let nodeCount = combo.nodeCount;
-  if (typeof nodeCount !== "number") {
-    const nodes = await resolveComboNodes(env, combo);
-    nodeCount = nodes.length;
+  let missingCount = combo.missingCount;
+  if (typeof nodeCount !== "number" || typeof missingCount !== "number") {
+    const resolved = await resolveComboDetails(env, combo);
+    nodeCount = resolved.nodes.length;
+    missingCount = resolved.missingCount;
     combo.nodeCount = nodeCount;
+    combo.missingCount = missingCount;
     await saveCombo(env, combo);
   }
   return {
     id: combo.id,
     name: combo.name,
+    enabled: combo.enabled !== false,
+    dedupe: Boolean(combo.dedupe),
+    rules: combo.rules || [],
     createdAt: combo.createdAt,
     updatedAt: combo.updatedAt,
     nodeCount,
+    missingCount,
     items: combo.items,
     links: buildLinks(origin, combo.id),
   };
+}
+
+const VALID_PROXY_TYPES = new Set<ProxyType>([
+  "vmess",
+  "vless",
+  "trojan",
+  "ss",
+  "hysteria2",
+  "tuic",
+  "anytls",
+]);
+
+function buildComboRules(rawRules: unknown): ComboRule[] {
+  if (!Array.isArray(rawRules)) return [];
+  const rules: ComboRule[] = [];
+  for (const raw of rawRules.slice(0, 50)) {
+    if (!raw || typeof raw !== "object") continue;
+    const r = raw as Record<string, unknown>;
+    const sourceId = String(r.sourceId || "").trim();
+    if (!sourceId) continue;
+    const include = typeof r.include === "string" ? r.include.trim().slice(0, 200) : "";
+    const exclude = typeof r.exclude === "string" ? r.exclude.trim().slice(0, 200) : "";
+    const types = Array.isArray(r.types)
+      ? (r.types as unknown[])
+          .map((t) => String(t).toLowerCase() as ProxyType)
+          .filter((t) => VALID_PROXY_TYPES.has(t))
+      : [];
+    rules.push({
+      sourceId,
+      ...(include ? { include } : {}),
+      ...(exclude ? { exclude } : {}),
+      ...(types.length ? { types: Array.from(new Set(types)) } : {}),
+    });
+  }
+  return rules;
 }
 
 /** 校验并规范化组合选择项：只保留订阅源里真实存在的节点 uri，并跨项去重计数。 */
@@ -262,7 +309,8 @@ async function buildComboItems(
 /** 刷新单个在线订阅源：失败时记录 lastError 并保留旧节点。 */
 async function refreshOneOnlineSource(
   env: Env,
-  src: SourceRecord
+  src: SourceRecord,
+  syncCombos = true
 ): Promise<{ ok: boolean; error?: string; source: SourceRecord }> {
   if (src.type !== "online" || !src.url) {
     return { ok: false, error: "仅在线订阅可刷新", source: src };
@@ -280,7 +328,7 @@ async function refreshOneOnlineSource(
     src.updatedAt = Date.now();
     src.lastError = undefined;
     await saveSource(env, src);
-    await refreshAffectedComboCounts(env, src.id);
+    if (syncCombos) await refreshAffectedComboCounts(env, src.id);
     return { ok: true, source: src };
   } catch (e) {
     const msg = e instanceof HttpError ? e.message : "刷新失败";
@@ -298,12 +346,17 @@ export async function refreshAllOnlineSources(
   let refreshed = 0;
   let failed = 0;
   const updated: SourceRecord[] = [];
-  for (const src of online) {
-    const res = await refreshOneOnlineSource(env, src);
-    if (res.ok) refreshed++;
-    else failed++;
-    updated.push(res.source);
+  const batchSize = 5;
+  for (let i = 0; i < online.length; i += batchSize) {
+    const batch = online.slice(i, i + batchSize);
+    const results = await Promise.all(batch.map((src) => refreshOneOnlineSource(env, src, false)));
+    for (const res of results) {
+      if (res.ok) refreshed++;
+      else failed++;
+      updated.push(res.source);
+    }
   }
+  if (refreshed > 0) await refreshAffectedComboCounts(env);
   return { refreshed, failed, sources: updated };
 }
 
@@ -606,9 +659,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (method === "POST") {
         const body = await readJsonBody(request);
         const rawItems = Array.isArray(body.items) ? body.items : [];
-        const { items, total } = await buildComboItems(env, rawItems);
-        if (items.length === 0) return json({ error: "请至少选择一个节点" }, 400);
-        if (total > MAX_NODES) return json({ error: `节点数量超过上限（${MAX_NODES}）` }, 400);
+        const { items } = await buildComboItems(env, rawItems);
+        const rules = buildComboRules(body.rules);
+        if (items.length === 0 && rules.length === 0) {
+          return json({ error: "请至少选择一个节点或添加一条筛选规则" }, 400);
+        }
 
         const name =
           String(body.name || "").trim().slice(0, 100) || `组合订阅 ${new Date().toLocaleString("zh-CN")}`;
@@ -617,15 +672,41 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           id: randomId(),
           name,
           items,
-          nodeCount: total,
+          rules: rules.length ? rules : undefined,
+          dedupe: Boolean(body.dedupe),
+          enabled: body.enabled !== false,
           createdAt: now,
           updatedAt: now,
         };
+        const resolved = await resolveComboDetails(env, rec);
+        if (resolved.nodes.length > MAX_NODES) {
+          return json({ error: `节点数量超过上限（${MAX_NODES}）` }, 400);
+        }
+        rec.nodeCount = resolved.nodes.length;
+        rec.missingCount = resolved.missingCount;
         await saveCombo(env, rec);
         await addComboId(env, rec.id);
         return json(await comboSummary(env, rec, origin));
       }
       return json({ error: "方法不允许" }, 405);
+    }
+
+    const comboActionMatch = /^\/api\/combos\/([A-Za-z0-9]+)\/(toggle|rotate)$/.exec(pathname);
+    if (comboActionMatch) {
+      if (method !== "POST") return json({ error: "方法不允许" }, 405);
+      const [, comboId, action] = comboActionMatch;
+      if (action === "toggle") {
+        const rec = await getCombo(env, comboId);
+        if (!rec) return json({ error: "组合订阅不存在" }, 404);
+        const body = await readJsonBody(request);
+        rec.enabled = typeof body.enabled === "boolean" ? body.enabled : rec.enabled === false;
+        rec.updatedAt = Date.now();
+        await saveCombo(env, rec);
+        return json(await comboSummary(env, rec, origin));
+      }
+      const rotated = await rotateComboId(env, comboId);
+      if (!rotated) return json({ error: "组合订阅不存在" }, 404);
+      return json(await comboSummary(env, rotated, origin));
     }
 
     const comboItemMatch = /^\/api\/combos\/([A-Za-z0-9]+)$/.exec(pathname);
@@ -635,14 +716,25 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         if (!rec) return json({ error: "组合订阅不存在" }, 404);
         const body = await readJsonBody(request);
         const rawItems = Array.isArray(body.items) ? body.items : [];
-        const { items, total } = await buildComboItems(env, rawItems);
-        if (items.length === 0) return json({ error: "请至少选择一个节点" }, 400);
-        if (total > MAX_NODES) return json({ error: `节点数量超过上限（${MAX_NODES}）` }, 400);
+        const { items } = await buildComboItems(env, rawItems);
+        const rules = buildComboRules(body.rules);
+        if (items.length === 0 && rules.length === 0) {
+          return json({ error: "请至少选择一个节点或添加一条筛选规则" }, 400);
+        }
 
         rec.name = String(body.name || "").trim().slice(0, 100) || rec.name;
         rec.items = items;
-        rec.nodeCount = total;
+        rec.rules = rules.length ? rules : undefined;
+        rec.dedupe = Boolean(body.dedupe);
+        if (typeof body.enabled === "boolean") rec.enabled = body.enabled;
         rec.updatedAt = Date.now();
+
+        const resolved = await resolveComboDetails(env, rec);
+        if (resolved.nodes.length > MAX_NODES) {
+          return json({ error: `节点数量超过上限（${MAX_NODES}）` }, 400);
+        }
+        rec.nodeCount = resolved.nodes.length;
+        rec.missingCount = resolved.missingCount;
         await saveCombo(env, rec);
         await addComboId(env, rec.id);
         return json(await comboSummary(env, rec, origin));
@@ -747,10 +839,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             items.push({ sourceId, uris });
           }
 
+          const rules = buildComboRules(r.rules);
           combos.push({
             id,
             name: String(r.name || "导入组合").trim().slice(0, 100) || "导入组合",
             items,
+            rules: rules.length ? rules : undefined,
+            dedupe: Boolean(r.dedupe),
+            enabled: r.enabled !== false,
             nodeCount: globalSeen.size,
             createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
             updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : Date.now(),
@@ -758,17 +854,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         }
 
         const res = await importBackup(env, sources, combos, mode);
-        // 导入后按实际源修正各组合 nodeCount
-        const allCombos = await listCombos(env);
-        await Promise.all(
-          allCombos.map(async (c) => {
-            const resolved = await resolveComboNodes(env, c);
-            if (c.nodeCount !== resolved.length) {
-              c.nodeCount = resolved.length;
-              await saveCombo(env, c);
-            }
-          })
-        );
+        await refreshAffectedComboCounts(env);
         return json({ ok: true, ...res });
       }
       return json({ error: "方法不允许" }, 405);

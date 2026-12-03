@@ -90,12 +90,24 @@ export interface ComboItem {
   uris: string[];
 }
 
-/** 组合订阅：由多个订阅源的部分节点组成，对外提供访问链接。 */
+/** 动态筛选规则：按订阅源、协议与关键词自动匹配节点。 */
+export interface ComboRule {
+  sourceId: string; // "*" 表示全部订阅源，或指定某个 sourceId
+  include?: string; // 以 "|" 分隔的包含关键词（不区分大小写）
+  exclude?: string; // 以 "|" 分隔的排除关键词（不区分大小写）
+  types?: ProxyType[];
+}
+
+/** 组合订阅：由多个订阅源的部分节点或动态规则组成，对外提供访问链接。 */
 export interface ComboRecord {
   id: string;
   name: string;
   items: ComboItem[];
+  rules?: ComboRule[];
+  dedupe?: boolean;
+  enabled?: boolean;
   nodeCount?: number;
+  missingCount?: number;
   createdAt: number;
   updatedAt: number;
 }
