@@ -1,0 +1,113 @@
+export type ProxyType =
+  | "vmess"
+  | "vless"
+  | "trojan"
+  | "ss"
+  | "hysteria2"
+  | "tuic"
+  | "anytls";
+
+/**
+ * 归一化后的节点。所有字段均可跨协议复用，
+ * 生成 Clash / sing-box / base64 时按需取用。
+ */
+export interface ProxyNode {
+  id: string; // 稳定的短 hash，用于前端去重/勾选
+  type: ProxyType;
+  name: string;
+  uri: string; // 原始链接，用于 base64 输出
+  server: string;
+  port: number;
+
+  // 凭据
+  uuid?: string;
+  alterId?: number;
+  security?: string; // vmess 加密方式
+  flow?: string; // vless flow
+  password?: string; // trojan / ss
+  method?: string; // ss 加密方式
+
+  // 传输层
+  network?: string; // tcp | ws | grpc | h2
+  wsPath?: string;
+  wsHost?: string;
+  grpcServiceName?: string;
+  httpPath?: string;
+  httpHost?: string;
+
+  // TLS
+  tls?: boolean;
+  sni?: string;
+  alpn?: string[];
+  fingerprint?: string;
+  allowInsecure?: boolean;
+
+  // REALITY
+  realityPublicKey?: string;
+  realityShortId?: string;
+
+  // ss 插件，原始字符串，如 "obfs-local;obfs=http;obfs-host=x"
+  plugin?: string;
+
+  // Hysteria2
+  obfs?: string;
+  obfsPassword?: string;
+  up?: string;
+  down?: string;
+  certPin?: string; // pinSHA256
+
+  // TUIC
+  congestionControl?: string;
+  udpRelayMode?: string;
+  disableSni?: boolean;
+  reduceRtt?: boolean;
+}
+
+export interface SubRecord {
+  id: string;
+  name: string;
+  createdAt: number;
+  nodes: ProxyNode[];
+}
+
+export type SourceType = "local" | "online";
+
+/** 订阅源：本地录入的节点，或在线订阅（缓存其节点）。 */
+export interface SourceRecord {
+  id: string;
+  name: string;
+  type: SourceType;
+  url?: string;
+  nodes: ProxyNode[];
+  createdAt: number;
+  updatedAt: number;
+  lastError?: string;
+}
+
+/** 组合订阅中的一项：某个订阅源里选中的节点链接。 */
+export interface ComboItem {
+  sourceId: string;
+  uris: string[];
+}
+
+/** 组合订阅：由多个订阅源的部分节点组成，对外提供访问链接。 */
+export interface ComboRecord {
+  id: string;
+  name: string;
+  items: ComboItem[];
+  nodeCount?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BackupPayload {
+  version: number;
+  exportedAt: number;
+  sources: SourceRecord[];
+  combos: ComboRecord[];
+}
+
+export interface Env {
+  SUBS: KVNamespace;
+  SETUP_TOKEN?: string;
+}
