@@ -116,16 +116,30 @@ function parseSsPlugin(raw: string): {
 
 /* ----------------------------- Clash ----------------------------- */
 
+function formatClashSpeed(raw: string): string {
+  const s = raw.trim();
+  return /^\d+$/.test(s) ? `${s} Mbps` : s;
+}
+
+function parseBandwidthMbps(raw: string): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kmg]?)/i.exec(raw);
+  if (!m) return 0;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const unit = m[2].toLowerCase();
+  if (unit === "g") return Math.round(val * 1000);
+  if (unit === "k") return Math.max(1, Math.round(val / 1000));
+  return Math.round(val);
+}
+
 function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
   const p: Record<string, unknown> = {
     name,
     type: node.type,
     server: node.server,
     port: node.port,
+    udp: true,
   };
-  if (node.type === "vmess" || node.type === "vless" || node.type === "trojan" || node.type === "ss") {
-    p.udp = true;
-  }
 
   if (node.type === "vmess") {
     p.uuid = node.uuid ?? "";
@@ -152,8 +166,8 @@ function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
       p.obfs = node.obfs;
       if (node.obfsPassword) p["obfs-password"] = node.obfsPassword;
     }
-    if (node.up) p.up = node.up;
-    if (node.down) p.down = node.down;
+    if (node.up) p.up = formatClashSpeed(node.up);
+    if (node.down) p.down = formatClashSpeed(node.down);
     if (node.certPin) p.fingerprint = node.certPin;
   } else if (node.type === "tuic") {
     p.uuid = node.uuid ?? "";
@@ -192,10 +206,11 @@ function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
   // 传输层
   const net = node.network || "tcp";
   if (node.type !== "ss") {
-    if (net === "ws") {
+    if (net === "ws" || net === "httpupgrade") {
       p.network = "ws";
       const ws: Record<string, unknown> = { path: node.wsPath || "/" };
       if (node.wsHost) ws.headers = { Host: node.wsHost };
+      if (net === "httpupgrade") ws["v2ray-http-upgrade"] = true;
       p["ws-opts"] = ws;
     } else if (net === "grpc") {
       p.network = "grpc";
@@ -223,22 +238,243 @@ export function buildClashProvider(nodes: ProxyNode[]): string {
   return dumpYaml({ proxies });
 }
 
+const CLASH_TEST_URL = "https://www.gstatic.com/generate_204";
+
+const CLASH_PRIVATE_RULES = [
+  "DOMAIN-SUFFIX,local,🎯 全球直连",
+  "DOMAIN-SUFFIX,lan,🎯 全球直连",
+  "DOMAIN-SUFFIX,localhost,🎯 全球直连",
+  "IP-CIDR,127.0.0.0/8,🎯 全球直连,no-resolve",
+  "IP-CIDR,10.0.0.0/8,🎯 全球直连,no-resolve",
+  "IP-CIDR,172.16.0.0/12,🎯 全球直连,no-resolve",
+  "IP-CIDR,192.168.0.0/16,🎯 全球直连,no-resolve",
+  "IP-CIDR,100.64.0.0/10,🎯 全球直连,no-resolve",
+  "IP-CIDR,169.254.0.0/16,🎯 全球直连,no-resolve",
+  "IP-CIDR,224.0.0.0/4,🎯 全球直连,no-resolve",
+  "IP-CIDR6,::1/128,🎯 全球直连,no-resolve",
+  "IP-CIDR6,fc00::/7,🎯 全球直连,no-resolve",
+  "IP-CIDR6,fe80::/10,🎯 全球直连,no-resolve",
+];
+
+const CLASH_AI_DOMAINS = [
+  "openai.com",
+  "chatgpt.com",
+  "oaistatic.com",
+  "oaiusercontent.com",
+  "auth0.com",
+  "anthropic.com",
+  "claude.ai",
+  "gemini.google.com",
+  "bard.google.com",
+  "generativelanguage.googleapis.com",
+  "aistudio.google.com",
+  "ai.google.dev",
+  "perplexity.ai",
+  "x.ai",
+  "grok.com",
+  "copilot.microsoft.com",
+  "cursor.sh",
+  "cursor.com",
+];
+
+const CLASH_PROXY_DOMAINS = [
+  "google.com",
+  "google.com.hk",
+  "googleapis.com",
+  "gstatic.com",
+  "googleusercontent.com",
+  "youtube.com",
+  "ytimg.com",
+  "googlevideo.com",
+  "youtu.be",
+  "github.com",
+  "githubusercontent.com",
+  "githubassets.com",
+  "github.io",
+  "x.com",
+  "twitter.com",
+  "twimg.com",
+  "t.co",
+  "telegram.org",
+  "t.me",
+  "tdesktop.com",
+  "discord.com",
+  "discordapp.com",
+  "discordapp.net",
+  "discord.gg",
+  "reddit.com",
+  "redd.it",
+  "wikipedia.org",
+  "wikimedia.org",
+  "netflix.com",
+  "nflxvideo.net",
+  "nflximg.net",
+  "spotify.com",
+  "twitch.tv",
+  "cloudflare.com",
+  "workers.dev",
+  "pages.dev",
+  "v2ex.com",
+  "medium.com",
+  "docker.com",
+  "ghcr.io",
+  "npmjs.org",
+  "pypi.org",
+];
+
+const CLASH_TELEGRAM_CIDRS = [
+  "IP-CIDR,91.108.4.0/22,🚀 节点选择,no-resolve",
+  "IP-CIDR,91.108.8.0/22,🚀 节点选择,no-resolve",
+  "IP-CIDR,91.108.12.0/22,🚀 节点选择,no-resolve",
+  "IP-CIDR,91.108.16.0/22,🚀 节点选择,no-resolve",
+  "IP-CIDR,91.108.56.0/22,🚀 节点选择,no-resolve",
+  "IP-CIDR,149.154.160.0/20,🚀 节点选择,no-resolve",
+  "IP-CIDR6,2001:67c:4e8::/48,🚀 节点选择,no-resolve",
+  "IP-CIDR6,2001:b28:f23d::/48,🚀 节点选择,no-resolve",
+  "IP-CIDR6,2001:b28:f23f::/48,🚀 节点选择,no-resolve",
+];
+
+const CLASH_CN_DOMAINS = [
+  "cn",
+  "qq.com",
+  "weixin.qq.com",
+  "wechat.com",
+  "tenpay.com",
+  "qpic.cn",
+  "gtimg.com",
+  "taobao.com",
+  "tmall.com",
+  "alipay.com",
+  "alipayobjects.com",
+  "alicdn.com",
+  "aliyun.com",
+  "jd.com",
+  "360buyimg.com",
+  "baidu.com",
+  "bdstatic.com",
+  "bcebos.com",
+  "bilibili.com",
+  "bilivideo.com",
+  "hdslb.com",
+  "zhihu.com",
+  "zhimg.com",
+  "163.com",
+  "126.com",
+  "netease.com",
+  "douyin.com",
+  "iesdouyin.com",
+  "bytedance.com",
+  "toutiao.com",
+  "weibo.com",
+  "sina.com.cn",
+  "meituan.com",
+  "dianping.com",
+  "xiaomi.com",
+  "mi.com",
+  "miui.com",
+  "huawei.com",
+  "dbankcdn.com",
+  "pinduoduo.com",
+  "yangkeduo.com",
+  "ctrip.com",
+  "12306.cn",
+  "wps.com",
+  "dingtalk.com",
+  "feishu.cn",
+  "gitee.com",
+  "csdn.net",
+  "apple.com",
+  "icloud.com",
+  "cdn-apple.com",
+  "mzstatic.com",
+  "steamcontent.com",
+  "steamstatic.com",
+  "quark.cn",
+];
+
 export function buildClash(nodes: ProxyNode[]): string {
   const { names, proxies } = buildClashProxies(nodes);
+  const rules = [
+    ...CLASH_PRIVATE_RULES,
+    ...CLASH_AI_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🤖 AI服务`),
+    ...CLASH_PROXY_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🚀 节点选择`),
+    ...CLASH_TELEGRAM_CIDRS,
+    ...CLASH_CN_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🎯 全球直连`),
+    "GEOIP,LAN,🎯 全球直连,no-resolve",
+    "GEOIP,CN,🎯 全球直连",
+    "MATCH,🐟 漏网之鱼",
+  ];
+
   const config = {
     "mixed-port": 7890,
     "allow-lan": false,
     mode: "rule",
     "log-level": "info",
+    ipv6: false,
+    dns: {
+      enable: true,
+      listen: "127.0.0.1:1053",
+      "enhanced-mode": "fake-ip",
+      "fake-ip-range": "198.18.0.1/16",
+      "fake-ip-filter": [
+        "*.lan",
+        "*.local",
+        "localhost.ptlogin2.qq.com",
+        "+.stun.*.*",
+        "time.*.com",
+        "ntp.*.com",
+        "*.msftconnecttest.com",
+        "*.msftncsi.com",
+      ],
+      "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+      "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
+      nameserver: ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+      fallback: ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"],
+      "fallback-filter": {
+        geoip: true,
+        "geoip-code": "CN",
+        ipcidr: ["240.0.0.0/4"],
+      },
+    },
     proxies,
     "proxy-groups": [
       {
-        name: "PROXY",
+        name: "🚀 节点选择",
         type: "select",
-        proxies: [...names, "DIRECT"],
+        proxies: ["♻️ 自动选择", "🔯 故障转移", ...names, "DIRECT"],
+      },
+      {
+        name: "♻️ 自动选择",
+        type: "url-test",
+        url: CLASH_TEST_URL,
+        interval: 300,
+        tolerance: 50,
+        proxies: names,
+      },
+      {
+        name: "🔯 故障转移",
+        type: "fallback",
+        url: CLASH_TEST_URL,
+        interval: 300,
+        proxies: names,
+      },
+      {
+        name: "🤖 AI服务",
+        type: "select",
+        proxies: ["🚀 节点选择", "♻️ 自动选择", ...names, "DIRECT"],
+      },
+      {
+        name: "🎯 全球直连",
+        type: "select",
+        proxies: ["DIRECT", "🚀 节点选择"],
+      },
+      {
+        name: "🐟 漏网之鱼",
+        type: "select",
+        proxies: ["🚀 节点选择", "♻️ 自动选择", "🎯 全球直连"],
       },
     ],
-    rules: ["MATCH,PROXY"],
+    rules,
   };
   return dumpYaml(config);
 }
@@ -279,11 +515,11 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
       out.obfs = { type: "salamander", password: node.obfsPassword || "" };
     }
     if (node.up) {
-      const mbps = parseInt(node.up, 10);
+      const mbps = parseBandwidthMbps(node.up);
       if (mbps) out.up_mbps = mbps;
     }
     if (node.down) {
-      const mbps = parseInt(node.down, 10);
+      const mbps = parseBandwidthMbps(node.down);
       if (mbps) out.down_mbps = mbps;
     }
   } else if (node.type === "tuic") {
@@ -291,8 +527,12 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
     out.password = node.password ?? "";
     out.congestion_control = node.congestionControl || "cubic";
     out.udp_relay_mode = node.udpRelayMode || "native";
+    if (node.reduceRtt) out.zero_rtt_handshake = true;
   } else if (node.type === "anytls") {
     out.password = node.password ?? "";
+    out.idle_session_check_interval = "30s";
+    out.idle_session_timeout = "30s";
+    out.min_idle_session = 5;
   }
 
   // TLS
@@ -329,6 +569,10 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
       if (node.wsPath) tr.path = node.wsPath;
       if (node.wsHost) tr.headers = { Host: node.wsHost };
       out.transport = tr;
+    } else if (net === "httpupgrade") {
+      const tr: Record<string, unknown> = { type: "httpupgrade", path: node.wsPath || "/" };
+      if (node.wsHost) tr.host = node.wsHost;
+      out.transport = tr;
     } else if (net === "grpc") {
       out.transport = { type: "grpc", service_name: node.grpcServiceName || "" };
     } else if (net === "h2" || net === "http") {
@@ -342,19 +586,93 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
   return out;
 }
 
-export function buildSingbox(nodes: ProxyNode[]): string {
+const SB_LOCAL_DOMAINS = ["local", "lan", "localhost"];
+const SB_TELEGRAM_CIDRS = [
+  "91.108.4.0/22",
+  "91.108.8.0/22",
+  "91.108.12.0/22",
+  "91.108.16.0/22",
+  "91.108.56.0/22",
+  "149.154.160.0/20",
+  "2001:67c:4e8::/48",
+  "2001:b28:f23d::/48",
+  "2001:b28:f23f::/48",
+];
+
+export function buildSingbox(nodes: ProxyNode[], opts: { tun?: boolean } = {}): string {
   const names = uniqueNames(nodes);
   const outbounds = nodes.map((n, i) => toSingboxOutbound(n, names[i]));
-  outbounds.push({ type: "selector", tag: "proxy", outbounds: [...names, "direct"], default: names[0] });
+  outbounds.push({
+    type: "urltest",
+    tag: "auto",
+    outbounds: names,
+    url: CLASH_TEST_URL,
+    interval: "5m",
+    tolerance: 50,
+  });
+  outbounds.push({
+    type: "selector",
+    tag: "proxy",
+    outbounds: ["auto", ...names, "direct"],
+    default: "auto",
+  });
+  outbounds.push({
+    type: "selector",
+    tag: "ai",
+    outbounds: ["proxy", "auto", ...names, "direct"],
+    default: "proxy",
+  });
   outbounds.push({ type: "direct", tag: "direct" });
 
+  const inbounds: Record<string, unknown>[] = [];
+  if (opts.tun !== false) {
+    inbounds.push({
+      type: "tun",
+      tag: "tun-in",
+      address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      stack: "mixed",
+      auto_route: true,
+      strict_route: true,
+    });
+  }
+  inbounds.push({
+    type: "mixed",
+    tag: "mixed-in",
+    listen: "127.0.0.1",
+    listen_port: 2080,
+  });
+
   const config = {
-    log: { level: "info" },
-    inbounds: [
-      { type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080 },
-    ],
+    log: { level: "info", timestamp: true },
+    dns: {
+      servers: [
+        { tag: "dns_local", type: "local" },
+        { tag: "dns_direct", type: "https", server: "223.5.5.5", path: "/dns-query" },
+        { tag: "dns_proxy", type: "https", server: "1.1.1.1", path: "/dns-query", detour: "proxy" },
+      ],
+      rules: [
+        { domain_suffix: [...SB_LOCAL_DOMAINS, ...CLASH_CN_DOMAINS], server: "dns_direct" },
+      ],
+      final: "dns_proxy",
+      strategy: "prefer_ipv4",
+      independent_cache: true,
+    },
+    inbounds,
     outbounds,
-    route: { rules: [], final: "proxy" },
+    route: {
+      rules: [
+        { action: "sniff" },
+        { protocol: "dns", action: "hijack-dns" },
+        { ip_is_private: true, outbound: "direct" },
+        { domain_suffix: CLASH_AI_DOMAINS, outbound: "ai" },
+        { domain_suffix: CLASH_PROXY_DOMAINS, outbound: "proxy" },
+        { ip_cidr: SB_TELEGRAM_CIDRS, outbound: "proxy" },
+        { domain_suffix: [...SB_LOCAL_DOMAINS, ...CLASH_CN_DOMAINS], outbound: "direct" },
+      ],
+      default_domain_resolver: "dns_local",
+      final: "proxy",
+      auto_detect_interface: true,
+    },
   };
   return JSON.stringify(config, null, 2);
 }

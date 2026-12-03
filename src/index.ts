@@ -154,7 +154,8 @@ async function serveSubscription(
     headers["content-type"] = "text/yaml; charset=utf-8";
     headers["profile-web-page-url"] = url.origin + "/";
   } else if (target === "singbox" || target === "sing-box" || target === "sb") {
-    body = buildSingbox(nodes);
+    const tun = url.searchParams.get("tun") !== "0";
+    body = buildSingbox(nodes, { tun });
     headers["content-type"] = "application/json; charset=utf-8";
   } else {
     body = buildBase64(nodes);

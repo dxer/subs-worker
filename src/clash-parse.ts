@@ -403,8 +403,13 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
     ? (raw["reality-opts"] as Record<string, unknown>)
     : undefined);
 
-  const wsPath = network === "ws" ? str(wsOpts?.path || "/") : undefined;
-  const wsHost = network === "ws" ? str(wsHeaders?.Host || wsHeaders?.host || "") || undefined : undefined;
+  const isHttpUpgrade = network === "ws" && truthy(wsOpts?.["v2ray-http-upgrade"]);
+  const finalNetwork = isHttpUpgrade ? "httpupgrade" : network;
+  const wsPath = finalNetwork === "ws" || finalNetwork === "httpupgrade" ? str(wsOpts?.path || "/") : undefined;
+  const wsHost =
+    finalNetwork === "ws" || finalNetwork === "httpupgrade"
+      ? str(wsHeaders?.Host || wsHeaders?.host || "") || undefined
+      : undefined;
   const grpcServiceName = network === "grpc" ? str(grpcOpts?.["grpc-service-name"] || "") || undefined : undefined;
   const httpPath = network === "h2" || network === "http" ? str(h2Opts?.path || "/") : undefined;
   const httpHost =
@@ -432,7 +437,7 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       id: uuid,
       aid: String(alterId),
       scy: security,
-      net: network,
+      net: finalNetwork,
       type: "none",
       host: wsHost || httpHost || "",
       path: wsPath || httpPath || grpcServiceName || "",
@@ -453,7 +458,7 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       uuid,
       alterId,
       security,
-      network,
+      network: finalNetwork,
       wsPath,
       wsHost,
       grpcServiceName,
@@ -473,7 +478,7 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
     const tls = truthy(raw.tls) || Boolean(realityPublicKey);
     const sni = str(raw.servername || raw.sni || "") || undefined;
     const qs = new URLSearchParams();
-    qs.set("type", network);
+    qs.set("type", finalNetwork);
     if (realityPublicKey) {
       qs.set("security", "reality");
       qs.set("pbk", realityPublicKey);
@@ -501,7 +506,7 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       port,
       uuid,
       flow,
-      network,
+      network: finalNetwork,
       wsPath,
       wsHost,
       grpcServiceName,
@@ -539,7 +544,7 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       server,
       port,
       password,
-      network,
+      network: finalNetwork,
       wsPath,
       wsHost,
       grpcServiceName,

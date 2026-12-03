@@ -101,7 +101,10 @@ function parseVmess(uri: string): ProxyNode {
     httpHost = String(j.host || "");
   }
 
-  const tls = String(j.tls || "").toLowerCase() === "tls" || String(j.tls) === "true";
+  const tls =
+    String(j.tls || "").toLowerCase() === "tls" ||
+    String(j.tls) === "true" ||
+    String(j.tls) === "1";
   const server = String(j.add || "");
   const name = String(j.ps || frag || `${server}:${j.port}`);
 
@@ -140,7 +143,7 @@ function parseVless(uri: string): ProxyNode {
   let grpcServiceName: string | undefined;
   let httpPath: string | undefined;
   let httpHost: string | undefined;
-  if (net === "ws") {
+  if (net === "ws" || net === "httpupgrade") {
     wsPath = p.get("path") || "/";
     wsHost = p.get("host") || undefined;
   } else if (net === "grpc") {
@@ -187,7 +190,7 @@ function parseTrojan(uri: string): ProxyNode {
   let wsPath: string | undefined;
   let wsHost: string | undefined;
   let grpcServiceName: string | undefined;
-  if (net === "ws") {
+  if (net === "ws" || net === "httpupgrade") {
     wsPath = p.get("path") || "/";
     wsHost = p.get("host") || undefined;
   } else if (net === "grpc") {

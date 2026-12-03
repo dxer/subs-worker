@@ -94,9 +94,21 @@ test("parseContent and generators support all 7 protocols cleanly", () => {
   assert.match(clash, /type: "hysteria2"/);
   assert.match(clash, /type: "tuic"/);
   assert.match(clash, /type: "anytls"/);
-  // udp: true 仅出现在 vmess/vless/trojan/ss 上，共 4 次
+  // Mihomo 全部 7 种协议均支持 udp: true
   const udpMatches = clash.match(/udp: true/g) || [];
-  assert.equal(udpMatches.length, 4);
+  assert.equal(udpMatches.length, 7);
+  assert.match(clash, /\ndns:\n/);
+  assert.match(clash, /proxy-server-nameserver:/);
+  assert.match(clash, /🚀 节点选择/);
+  assert.match(clash, /♻️ 自动选择/);
+  assert.match(clash, /🤖 AI服务/);
+  assert.match(clash, /🎯 全球直连/);
+  assert.match(clash, /🐟 漏网之鱼/);
+  assert.match(clash, /IP-CIDR,192\.168\.0\.0\/16,🎯 全球直连,no-resolve/);
+  assert.match(clash, /DOMAIN-SUFFIX,openai\.com,🤖 AI服务/);
+  assert.match(clash, /DOMAIN-SUFFIX,cn,🎯 全球直连/);
+  assert.match(clash, /GEOIP,CN,🎯 全球直连/);
+  assert.match(clash, /MATCH,🐟 漏网之鱼/);
 
   const provider = buildClashProvider(nodes);
   assert.ok(provider.startsWith("proxies:\n"));
@@ -105,10 +117,39 @@ test("parseContent and generators support all 7 protocols cleanly", () => {
   assert.ok(!provider.includes("rules:"));
 
   const sb = JSON.parse(buildSingbox(nodes));
-  assert.equal(sb.outbounds.length, 9); // 7 proxies + selector + direct
+  assert.equal(sb.outbounds.length, 11); // 7 proxies + auto + proxy + ai + direct
   assert.equal(sb.outbounds[4].type, "hysteria2");
   assert.equal(sb.outbounds[5].type, "tuic");
   assert.equal(sb.outbounds[6].type, "anytls");
+  assert.equal(sb.outbounds[6].idle_session_check_interval, "30s");
+  assert.equal(sb.dns.servers[0].type, "local");
+  assert.equal(sb.dns.servers[2].type, "https");
+  assert.equal(sb.route.default_domain_resolver, "dns_local");
+  assert.equal(sb.route.rules[0].action, "sniff");
+  assert.equal(sb.route.rules[1].action, "hijack-dns");
+  assert.equal(sb.route.rules[2].ip_is_private, true);
+  assert.equal(sb.inbounds.length, 2);
+  assert.equal(sb.inbounds[0].type, "tun");
+  assert.deepEqual(sb.inbounds[0].address, ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]);
+
+  const sbNoTun = JSON.parse(buildSingbox(nodes, { tun: false }));
+  assert.equal(sbNoTun.inbounds.length, 1);
+  assert.equal(sbNoTun.inbounds[0].type, "mixed");
+
+  // 验证 httpupgrade 与 hy2 带宽单位归一化
+  const extra = parseContent(
+    [
+      "vless://22222222-2222-2222-2222-222222222222@hu.example.com:443?type=httpupgrade&security=tls&path=%2Fhu&host=hu.example.com#VLESS-HU",
+      "hy2://pw@hy.example.com:443?up=100&down=1%20Gbps#Hy2-BW",
+    ].join("\n")
+  );
+  const extraClash = buildClash(extra.nodes);
+  assert.match(extraClash, /v2ray-http-upgrade: true/);
+  assert.match(extraClash, /up: "100 Mbps"/);
+  const extraSb = JSON.parse(buildSingbox(extra.nodes));
+  assert.equal(extraSb.outbounds[0].transport.type, "httpupgrade");
+  assert.equal(extraSb.outbounds[1].up_mbps, 100);
+  assert.equal(extraSb.outbounds[1].down_mbps, 1000);
 
   const b64 = buildBase64(nodes);
   const reparsed = parseContent(b64);
