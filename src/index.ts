@@ -1,56 +1,74 @@
-import type { ComboItem, ComboRecord, ComboRule, Env, ProxyNode, ProxyType, SourceRecord } from "./types";
+import type {
+  ComboItem,
+  ComboRecord,
+  ComboRule,
+  Env,
+  ProxyNode,
+  ProxyType,
+  SourceRecord,
+  SourceSummary,
+} from "./types";
 import { parseContent, parseUri } from "./parse";
 import { buildBase64, buildClash, buildClashProvider, buildSingbox } from "./generate";
+import { ensureSchema } from "./db";
 import {
-  addComboId,
-  addSourceId,
+  buildSourceStatements,
+  cleanupExpired,
   deleteCombo,
   deleteSource,
   exportBackup,
   getCombo,
   getLegacySub,
   getSource,
+  getSourcesByIds,
   importBackup,
   listCombos,
   listSources,
+  listSourcesFull,
   randomId,
   refreshAffectedComboCounts,
-  removeComboId,
-  removeSourceId,
   resolveComboDetails,
   resolveComboNodes,
   rotateComboId,
+  sameNodeUris,
   saveCombo,
   saveSource,
+  setComboEnabled,
+  updateSourceError,
+  updateSourceMeta,
+  writeStatementGroups,
 } from "./store";
+import { migrateFromKV } from "./migrate";
 import { UI_CSS, UI_HTML, UI_JS } from "./ui/index";
 import {
   addSecurityHeaders,
+  clearRateLimitD1,
+  consumeRateLimitD1,
   fetchRemoteText,
   HttpError,
-  isRateLimitedKV,
   MAX_NODES,
   MAX_URI_LENGTH,
   rateLimit,
   readJsonBody,
-  recordRateLimitFailureKV,
   validateRemoteUrl,
 } from "./security";
 import {
   buildSessionCookie,
   clearSessionCookie,
+  createInitialUser,
   createSession,
   destroySession,
   getCookie,
   getCredentials,
   hasCredentials,
-  saveCredentials,
   SESSION_COOKIE,
   sameOrigin,
   timingSafeEqual,
+  updateCredentials,
   verifyCredentials,
   verifySession,
   verifyUserPassword,
+  type AuthUser,
 } from "./auth";
 
 function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -77,7 +95,7 @@ function extractBearer(request: Request): string | null {
   return null;
 }
 
-async function getAuthUser(request: Request, env: Env): Promise<string | null> {
+async function getAuthUser(request: Request, env: Env): Promise<AuthUser | null> {
   const cookie = getCookie(request, SESSION_COOKIE);
   if (cookie) {
     const user = await verifySession(env, cookie);
@@ -180,13 +198,13 @@ function clientIp(request: Request): string {
   );
 }
 
-function sourceSummary(s: SourceRecord) {
+function sourceSummary(s: SourceSummary | SourceRecord) {
   return {
     id: s.id,
     name: s.name,
     type: s.type,
     url: s.url ?? null,
-    nodeCount: s.nodes.length,
+    nodeCount: "nodes" in s && Array.isArray(s.nodes) ? s.nodes.length : (s as SourceSummary).nodeCount,
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
     lastError: s.lastError ?? null,
@@ -200,17 +218,7 @@ function sourceDetail(s: SourceRecord) {
   };
 }
 
-async function comboSummary(env: Env, combo: ComboRecord, origin: string) {
-  let nodeCount = combo.nodeCount;
-  let missingCount = combo.missingCount;
-  if (typeof nodeCount !== "number" || typeof missingCount !== "number") {
-    const resolved = await resolveComboDetails(env, combo);
-    nodeCount = resolved.nodes.length;
-    missingCount = resolved.missingCount;
-    combo.nodeCount = nodeCount;
-    combo.missingCount = missingCount;
-    await saveCombo(env, combo);
-  }
+function comboSummary(combo: ComboRecord, origin: string) {
   return {
     id: combo.id,
     name: combo.name,
@@ -219,8 +227,8 @@ async function comboSummary(env: Env, combo: ComboRecord, origin: string) {
     rules: combo.rules || [],
     createdAt: combo.createdAt,
     updatedAt: combo.updatedAt,
-    nodeCount,
-    missingCount,
+    nodeCount: combo.nodeCount ?? 0,
+    missingCount: combo.missingCount ?? 0,
     items: combo.items,
     links: buildLinks(origin, combo.id),
   };
@@ -264,7 +272,8 @@ function buildComboRules(rawRules: unknown): ComboRule[] {
 /** 校验并规范化组合选择项：只保留订阅源里真实存在的节点 uri，并跨项去重计数。 */
 async function buildComboItems(
   env: Env,
-  rawItems: unknown[]
+  rawItems: unknown[],
+  userId: number
 ): Promise<{ items: ComboItem[]; total: number }> {
   const parsed: { sourceId: string; uris: string[] }[] = [];
   const sourceIds = new Set<string>();
@@ -280,12 +289,9 @@ async function buildComboItems(
     sourceIds.add(sourceId);
   }
 
-  const idList = Array.from(sourceIds);
-  const fetched = await Promise.all(idList.map((id) => getSource(env, id)));
+  const fetched = await getSourcesByIds(env, Array.from(sourceIds), userId);
   const sourceMap = new Map<string, SourceRecord>();
-  for (let i = 0; i < idList.length; i++) {
-    if (fetched[i]) sourceMap.set(idList[i], fetched[i]!);
-  }
+  for (const src of fetched) sourceMap.set(src.id, src);
 
   const items: ComboItem[] = [];
   const globalSeen = new Set<string>();
@@ -322,41 +328,104 @@ async function refreshOneOnlineSource(
     if (nodes.length === 0) {
       const msg = "刷新后未解析到节点，已保留原节点";
       src.lastError = msg;
-      await saveSource(env, src);
+      await updateSourceError(env, src.id, msg);
       return { ok: false, error: msg, source: src };
     }
+    const changed = !sameNodeUris(src.nodes, nodes);
+    const now = Date.now();
     src.nodes = nodes;
-    src.updatedAt = Date.now();
+    src.updatedAt = now;
+    src.lastFetchedAt = now;
     src.lastError = undefined;
-    await saveSource(env, src);
-    if (syncCombos) await refreshAffectedComboCounts(env, src.id);
+    if (changed) {
+      await saveSource(env, src);
+      if (syncCombos) await refreshAffectedComboCounts(env, src.id);
+    } else {
+      await updateSourceMeta(env, src);
+    }
     return { ok: true, source: src };
   } catch (e) {
     const msg = e instanceof HttpError ? e.message : "刷新失败";
     src.lastError = msg;
-    await saveSource(env, src);
+    await updateSourceError(env, src.id, msg);
     return { ok: false, error: msg, source: src };
   }
 }
 
+/**
+ * 批量刷新在线订阅：并发拉取，所有写库语句合并成少量 batch 执行，
+ * 避免订阅源较多时触发免费档单次调用 50 条查询上限。
+ */
 export async function refreshAllOnlineSources(
-  env: Env
+  env: Env,
+  userId?: number
 ): Promise<{ refreshed: number; failed: number; sources: SourceRecord[] }> {
-  const all = await listSources(env);
+  const all = await listSourcesFull(env, userId);
   const online = all.filter((s) => s.type === "online" && Boolean(s.url));
   let refreshed = 0;
   let failed = 0;
   const updated: SourceRecord[] = [];
+  const groups: D1PreparedStatement[][] = [];
   const batchSize = 5;
+
   for (let i = 0; i < online.length; i += batchSize) {
     const batch = online.slice(i, i + batchSize);
-    const results = await Promise.all(batch.map((src) => refreshOneOnlineSource(env, src, false)));
+    const results = await Promise.all(
+      batch.map(async (src) => {
+        try {
+          const content = await fetchRemoteText(src.url!);
+          const nodes = parseContent(content).nodes.slice(0, MAX_NODES);
+          if (nodes.length === 0) {
+            const msg = "刷新后未解析到节点，已保留原节点";
+            src.lastError = msg;
+            return { ok: false, error: msg, source: src, changed: false };
+          }
+          const changed = !sameNodeUris(src.nodes, nodes);
+          const now = Date.now();
+          src.nodes = nodes;
+          src.updatedAt = now;
+          src.lastFetchedAt = now;
+          src.lastError = undefined;
+          return { ok: true, source: src, changed };
+        } catch (e) {
+          const msg = e instanceof HttpError ? e.message : "刷新失败";
+          src.lastError = msg;
+          return { ok: false, error: msg, source: src, changed: false };
+        }
+      })
+    );
+
     for (const res of results) {
       if (res.ok) refreshed++;
       else failed++;
       updated.push(res.source);
+      const ownerId = res.source.userId ?? 1;
+      if (res.ok) {
+        if (res.changed) {
+          groups.push(buildSourceStatements(env.SUBS, res.source, ownerId));
+        } else {
+          groups.push([
+            env.SUBS.prepare(
+              "UPDATE sources SET last_error = NULL, last_fetched_at = ?, updated_at = ? WHERE id = ?"
+            ).bind(
+              res.source.lastFetchedAt ?? Date.now(),
+              res.source.updatedAt ?? Date.now(),
+              res.source.id
+            ),
+          ]);
+        }
+      } else {
+        groups.push([
+          env.SUBS.prepare("UPDATE sources SET last_error = ? WHERE id = ?").bind(
+            res.source.lastError ?? null,
+            res.source.id
+          ),
+        ]);
+      }
     }
   }
+
+  if (groups.length > 0) await writeStatementGroups(env, groups, 500);
   if (refreshed > 0) await refreshAffectedComboCounts(env);
   return { refreshed, failed, sources: updated };
 }
@@ -393,10 +462,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   const subMatch = /^\/sub\/([A-Za-z0-9]+)(?:\/([A-Za-z0-9-]+))?$/.exec(pathname);
   if (subMatch && method === "GET") {
+    await ensureSchema(env);
     return serveSubscription(request, env, subMatch[1], subMatch[2]);
   }
 
   if (pathname.startsWith("/api/")) {
+    await ensureSchema(env);
     const ip = clientIp(request);
 
     /* ---------- 初始化状态 ---------- */
@@ -413,7 +484,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         authenticated: Boolean(user),
         needsSetup: false,
         requiresSetupToken: false,
-        user: user || null,
+        user: user?.username ?? null,
       });
     }
 
@@ -422,7 +493,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     if (pathname === "/api/setup") {
       if (method !== "POST") return json({ error: "方法不允许" }, 405);
       if (!sameOrigin(request, url)) return json({ error: "非法请求来源" }, 403);
-      if (await isRateLimitedKV(env.SUBS, `setup:${ip}`, 5)) {
+      if (!(await consumeRateLimitD1(env.SUBS, `setup:${ip}`, 5, 600))) {
         return json({ error: "初始化尝试过于频繁，请稍后再试" }, 429);
       }
       if (await hasCredentials(env)) return json({ error: "已初始化，请直接登录", needsSetup: false }, 409);
@@ -431,7 +502,6 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (env.SETUP_TOKEN) {
         const provided = String(body.setupToken ?? "");
         if (!timingSafeEqual(provided, env.SETUP_TOKEN)) {
-          await recordRateLimitFailureKV(env.SUBS, `setup:${ip}`, 600);
           return json({ error: "初始化口令错误" }, 403);
         }
       }
@@ -439,16 +509,18 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       const username = String(body.username ?? "").trim();
       const password = String(body.password ?? "");
       if (username.length < 1 || username.length > USERNAME_MAX) {
-        await recordRateLimitFailureKV(env.SUBS, `setup:${ip}`, 600);
         return json({ error: `用户名长度需在 1-${USERNAME_MAX} 个字符` }, 400);
       }
       if (password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) {
-        await recordRateLimitFailureKV(env.SUBS, `setup:${ip}`, 600);
         return json({ error: `密码长度需在 ${PASSWORD_MIN}-${PASSWORD_MAX} 个字符` }, 400);
       }
-      await saveCredentials(env, username, password);
-      const token = await createSession(env, username);
-      return json({ ok: true, user: username, token }, 200, {
+      const created = await createInitialUser(env, username, password);
+      if (!created) {
+        return json({ error: "已初始化，请直接登录", needsSetup: false }, 409);
+      }
+      await clearRateLimitD1(env.SUBS, `setup:${ip}`);
+      const token = await createSession(env, created.id);
+      return json({ ok: true, user: created.username, token }, 200, {
         "set-cookie": buildSessionCookie(token, isSecure(request)),
       });
     }
@@ -458,7 +530,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     if (pathname === "/api/login") {
       if (method !== "POST") return json({ error: "方法不允许" }, 405);
       if (!sameOrigin(request, url)) return json({ error: "非法请求来源" }, 403);
-      if (await isRateLimitedKV(env.SUBS, `login:${ip}`, 10)) {
+      if (!(await consumeRateLimitD1(env.SUBS, `login:${ip}`, 10, 300))) {
         return json({ error: "登录尝试过于频繁，请稍后再试" }, 429);
       }
       if (!(await hasCredentials(env))) {
@@ -467,12 +539,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       const body = await readJsonBody(request);
       const username = String(body.username ?? "");
       const password = String(body.password ?? "");
-      if (!(await verifyCredentials(env, username, password))) {
-        await recordRateLimitFailureKV(env.SUBS, `login:${ip}`, 300);
+      const authenticated = await verifyCredentials(env, username, password);
+      if (!authenticated) {
         return json({ error: "用户名或密码错误" }, 401);
       }
-      const token = await createSession(env, username);
-      return json({ ok: true, user: username, token }, 200, {
+      await clearRateLimitD1(env.SUBS, `login:${ip}`);
+      const token = await createSession(env, authenticated.id);
+      return json({ ok: true, user: authenticated.username, token }, 200, {
         "set-cookie": buildSessionCookie(token, isSecure(request)),
       });
     }
@@ -515,20 +588,32 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (newPassword.length < PASSWORD_MIN || newPassword.length > PASSWORD_MAX) {
         return json({ error: `新密码长度需在 ${PASSWORD_MIN}-${PASSWORD_MAX} 个字符` }, 400);
       }
-      await saveCredentials(env, newUsername, newPassword);
-      const oldSid = getCookie(request, SESSION_COOKIE) || extractBearer(request);
-      if (oldSid) await destroySession(env, oldSid);
-      const token = await createSession(env, newUsername);
+      await updateCredentials(env, cred.id, newUsername, newPassword);
+      const token = await createSession(env, cred.id);
       return json({ ok: true, user: newUsername, token }, 200, {
         "set-cookie": buildSessionCookie(token, isSecure(request)),
       });
+    }
+
+    /* ---------- 旧 KV 数据一次性迁移 ---------- */
+
+    if (pathname === "/api/migrate-kv") {
+      if (method !== "POST") return json({ error: "方法不允许" }, 405);
+      if (!env.LEGACY_KV) {
+        return json({ error: "未绑定 LEGACY_KV，无需迁移" }, 400);
+      }
+      if (!rateLimit(`migrate:${ip}`, 5, 60_000)) {
+        return json({ error: "操作过于频繁，请稍后再试" }, 429);
+      }
+      const res = await migrateFromKV(env, user.id);
+      return json({ ok: true, ...res });
     }
 
     /* ---------- 订阅源 ---------- */
 
     if (pathname === "/api/sources") {
       if (method === "GET") {
-        const sources = await listSources(env);
+        const sources = await listSources(env, user.id);
         return json(sources.map(sourceSummary));
       }
       if (method === "POST") {
@@ -555,15 +640,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         const now = Date.now();
         const rec: SourceRecord = {
           id: randomId(),
+          userId: user.id,
           name,
           type,
           url: sourceUrl,
           nodes,
           createdAt: now,
           updatedAt: now,
+          ...(type === "online" ? { lastFetchedAt: now } : {}),
         };
         await saveSource(env, rec);
-        await addSourceId(env, rec.id);
         return json(sourceDetail(rec));
       }
       return json({ error: "方法不允许" }, 405);
@@ -574,7 +660,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (!rateLimit(`refresh-all:${ip}`, 10, 60_000)) {
         return json({ error: "刷新过于频繁，请稍后再试" }, 429);
       }
-      const res = await refreshAllOnlineSources(env);
+      const res = await refreshAllOnlineSources(env, user.id);
       return json({
         refreshed: res.refreshed,
         failed: res.failed,
@@ -589,7 +675,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         return json({ error: "刷新过于频繁，请稍后再试" }, 429);
       }
       const src = await getSource(env, refreshMatch[1]);
-      if (!src) return json({ error: "订阅不存在" }, 404);
+      if (!src || src.userId !== user.id) return json({ error: "订阅不存在" }, 404);
       if (src.type !== "online" || !src.url) return json({ error: "仅在线订阅可刷新" }, 400);
       const res = await refreshOneOnlineSource(env, src);
       if (!res.ok) return json({ error: res.error || "刷新失败" }, 400);
@@ -600,15 +686,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     if (sourceItemMatch) {
       if (method === "GET") {
         const src = await getSource(env, sourceItemMatch[1]);
-        if (!src) return json({ error: "订阅不存在" }, 404);
+        if (!src || src.userId !== user.id) return json({ error: "订阅不存在" }, 404);
         return json(sourceDetail(src));
       }
       if (method === "PUT") {
         const src = await getSource(env, sourceItemMatch[1]);
-        if (!src) return json({ error: "订阅不存在" }, 404);
+        if (!src || src.userId !== user.id) return json({ error: "订阅不存在" }, 404);
         const body = await readJsonBody(request);
         const type = body.type === "online" ? "online" : "local";
         const name = String(body.name || "").trim().slice(0, 100) || src.name;
+        const prevNodes = src.nodes;
 
         if (type === "online") {
           const sourceUrl = String(body.url || "").trim();
@@ -636,13 +723,17 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
         src.name = name;
         src.updatedAt = Date.now();
-        await saveSource(env, src);
-        await refreshAffectedComboCounts(env, src.id);
+        const nodesChanged = !sameNodeUris(prevNodes, src.nodes);
+        if (nodesChanged) {
+          await saveSource(env, src);
+          await refreshAffectedComboCounts(env, src.id);
+        } else {
+          await updateSourceMeta(env, src);
+        }
         return json(sourceDetail(src));
       }
       if (method === "DELETE") {
-        await removeSourceId(env, sourceItemMatch[1]);
-        await deleteSource(env, sourceItemMatch[1]);
+        await deleteSource(env, sourceItemMatch[1], user.id);
         await refreshAffectedComboCounts(env, sourceItemMatch[1]);
         return json({ ok: true });
       }
@@ -653,14 +744,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
     if (pathname === "/api/combos") {
       if (method === "GET") {
-        const combos = await listCombos(env);
-        const summaries = await Promise.all(combos.map((c) => comboSummary(env, c, origin)));
-        return json(summaries);
+        const combos = await listCombos(env, user.id);
+        return json(combos.map((c) => comboSummary(c, origin)));
       }
       if (method === "POST") {
         const body = await readJsonBody(request);
         const rawItems = Array.isArray(body.items) ? body.items : [];
-        const { items } = await buildComboItems(env, rawItems);
+        const { items } = await buildComboItems(env, rawItems, user.id);
         const rules = buildComboRules(body.rules);
         if (items.length === 0 && rules.length === 0) {
           return json({ error: "请至少选择一个节点或添加一条筛选规则" }, 400);
@@ -671,6 +761,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         const now = Date.now();
         const rec: ComboRecord = {
           id: randomId(),
+          userId: user.id,
           name,
           items,
           rules: rules.length ? rules : undefined,
@@ -686,8 +777,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         rec.nodeCount = resolved.nodes.length;
         rec.missingCount = resolved.missingCount;
         await saveCombo(env, rec);
-        await addComboId(env, rec.id);
-        return json(await comboSummary(env, rec, origin));
+        return json(comboSummary(rec, origin));
       }
       return json({ error: "方法不允许" }, 405);
     }
@@ -697,27 +787,25 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (method !== "POST") return json({ error: "方法不允许" }, 405);
       const [, comboId, action] = comboActionMatch;
       if (action === "toggle") {
-        const rec = await getCombo(env, comboId);
-        if (!rec) return json({ error: "组合订阅不存在" }, 404);
         const body = await readJsonBody(request);
-        rec.enabled = typeof body.enabled === "boolean" ? body.enabled : rec.enabled === false;
-        rec.updatedAt = Date.now();
-        await saveCombo(env, rec);
-        return json(await comboSummary(env, rec, origin));
+        const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
+        const rec = await setComboEnabled(env, comboId, enabled, user.id);
+        if (!rec) return json({ error: "组合订阅不存在" }, 404);
+        return json(comboSummary(rec, origin));
       }
-      const rotated = await rotateComboId(env, comboId);
+      const rotated = await rotateComboId(env, comboId, user.id);
       if (!rotated) return json({ error: "组合订阅不存在" }, 404);
-      return json(await comboSummary(env, rotated, origin));
+      return json(comboSummary(rotated, origin));
     }
 
     const comboItemMatch = /^\/api\/combos\/([A-Za-z0-9]+)$/.exec(pathname);
     if (comboItemMatch) {
       if (method === "PUT") {
         const rec = await getCombo(env, comboItemMatch[1]);
-        if (!rec) return json({ error: "组合订阅不存在" }, 404);
+        if (!rec || rec.userId !== user.id) return json({ error: "组合订阅不存在" }, 404);
         const body = await readJsonBody(request);
         const rawItems = Array.isArray(body.items) ? body.items : [];
-        const { items } = await buildComboItems(env, rawItems);
+        const { items } = await buildComboItems(env, rawItems, user.id);
         const rules = buildComboRules(body.rules);
         if (items.length === 0 && rules.length === 0) {
           return json({ error: "请至少选择一个节点或添加一条筛选规则" }, 400);
@@ -737,12 +825,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         rec.nodeCount = resolved.nodes.length;
         rec.missingCount = resolved.missingCount;
         await saveCombo(env, rec);
-        await addComboId(env, rec.id);
-        return json(await comboSummary(env, rec, origin));
+        return json(comboSummary(rec, origin));
       }
       if (method === "DELETE") {
-        await removeComboId(env, comboItemMatch[1]);
-        await deleteCombo(env, comboItemMatch[1]);
+        await deleteCombo(env, comboItemMatch[1], user.id);
         return json({ ok: true });
       }
       return json({ error: "方法不允许" }, 405);
@@ -752,7 +838,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
     if (pathname === "/api/backup") {
       if (method === "GET") {
-        const payload = await exportBackup(env);
+        const payload = await exportBackup(env, user.id);
         const stamp = new Date(payload.exportedAt).toISOString().slice(0, 10);
         return json(payload, 200, {
           "content-disposition": `attachment; filename="subs-backup-${stamp}.json"`,
@@ -854,7 +940,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           });
         }
 
-        const res = await importBackup(env, sources, combos, mode);
+        const res = await importBackup(env, user.id, sources, combos, mode);
         await refreshAffectedComboCounts(env);
         return json({ ok: true, ...res });
       }
@@ -909,6 +995,11 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(refreshAllOnlineSources(env));
+    ctx.waitUntil(
+      (async () => {
+        await ensureSchema(env);
+        await Promise.all([refreshAllOnlineSources(env), cleanupExpired(env)]);
+      })()
+    );
   },
 };

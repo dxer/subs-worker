@@ -2,18 +2,23 @@ name = "subs-worker"
 main = "src/index.ts"
 compatibility_date = "2025-03-01"
 
-# 1) 先创建一个 KV 命名空间：
-#    npx wrangler kv namespace create SUBS
-#    然后把命令输出的 id 填到下面。
-# 2) 无需配置任何密钥。首次访问站点会引导设置用户名和密码，凭据保存在 KV。
-#    忘记密码可删除 KV 键 auth:credentials 后重新初始化：
-#    npx wrangler kv key delete --binding=SUBS "auth:credentials"
+# 1) 创建 D1 数据库：
+#    npx wrangler d1 create subs-db
+#    把输出的 database_id 填到下面。
+# 2) 无需配置任何密钥；首次访问会引导设置用户名和密码（凭据存 D1 的 users 表）。
+#    表结构会在首次请求时自动创建（等价于 migrations/0001_init.sql），无需手动执行 SQL。
 # 3) 可选：设置初始化口令（防部署后至首次访问期间被他人抢先初始化）：
 #    npx wrangler secret put SETUP_TOKEN
-[[kv_namespaces]]
+[[d1_databases]]
 binding = "SUBS"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+database_name = "subs-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
-# 可选：启用定时自动刷新在线订阅（例如每 6 小时一次）
+# 可选：仅从旧版 KV 迁移数据时绑定旧 KV（变量名必须是 LEGACY_KV），迁移完成后可删掉
+# [[kv_namespaces]]
+# binding = "LEGACY_KV"
+# id = "YOUR_OLD_KV_NAMESPACE_ID"
+
+# 可选：启用定时自动刷新在线订阅 + 清理过期会话/限流记录（例如每 6 小时一次）
 # [triggers]
 # crons = ["0 */6 * * *"]

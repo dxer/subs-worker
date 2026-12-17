@@ -75,10 +75,24 @@ export type SourceType = "local" | "online";
 /** 订阅源：本地录入的节点，或在线订阅（缓存其节点）。 */
 export interface SourceRecord {
   id: string;
+  userId?: number;
   name: string;
   type: SourceType;
   url?: string;
   nodes: ProxyNode[];
+  createdAt: number;
+  updatedAt: number;
+  lastFetchedAt?: number;
+  lastError?: string;
+}
+
+/** 订阅源列表摘要（不含节点明细，节点按需拉取）。 */
+export interface SourceSummary {
+  id: string;
+  name: string;
+  type: SourceType;
+  url?: string;
+  nodeCount: number;
   createdAt: number;
   updatedAt: number;
   lastError?: string;
@@ -101,6 +115,7 @@ export interface ComboRule {
 /** 组合订阅：由多个订阅源的部分节点或动态规则组成，对外提供访问链接。 */
 export interface ComboRecord {
   id: string;
+  userId?: number;
   name: string;
   items: ComboItem[];
   rules?: ComboRule[];
@@ -120,6 +135,8 @@ export interface BackupPayload {
 }
 
 export interface Env {
-  SUBS: KVNamespace;
+  SUBS: D1Database;
+  /** 可选：仅用于从旧版 KV 数据一次性迁移。 */
+  LEGACY_KV?: KVNamespace;
   SETUP_TOKEN?: string;
 }

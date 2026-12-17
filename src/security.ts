@@ -198,7 +198,7 @@ export function addSecurityHeaders(headers: Headers): void {
   headers.set("x-robots-tag", "noindex, nofollow");
 }
 
-/* ----------------------------- 限流（内存 + 认证接口 KV 持久化） ----------------------------- */
+/* ----------------------------- 限流（API 内存 + 认证接口 D1 持久化） ----------------------------- */
 
 const buckets = new Map<string, { count: number; reset: number }>();
 
@@ -215,42 +215,34 @@ export function rateLimit(key: string, limit: number, windowMs: number): boolean
   return true;
 }
 
-const RL_PREFIX = "rl:";
-
-export async function isRateLimitedKV(kv: KVNamespace, key: string, limit: number): Promise<boolean> {
-  if (!rateLimit(key, limit, 5 * 60_000)) return true;
-  const raw = await kv.get(RL_PREFIX + key);
-  if (!raw) return false;
-  try {
-    const data = JSON.parse(raw) as { count?: number; reset?: number };
-    if (typeof data.reset === "number" && Date.now() > data.reset) return false;
-    return typeof data.count === "number" && data.count >= limit;
-  } catch {
-    return false;
-  }
+/**
+ * 原子预扣一次尝试：单条 UPSERT ... RETURNING 完成计数+判断，
+ * 并发请求不会都先通过检查再各自触发 PBKDF2。
+ * 返回 false 表示已达到上限（本次调用同样计入）。
+ */
+export async function consumeRateLimitD1(
+  db: D1Database,
+  bucket: string,
+  limit: number,
+  windowSec = 300
+): Promise<boolean> {
+  const now = Date.now();
+  const resetAt = now + Math.max(60, windowSec) * 1000;
+  const row = await db
+    .prepare(
+      `INSERT INTO rate_limits (bucket, count, reset_at) VALUES (?, 1, ?)
+       ON CONFLICT(bucket) DO UPDATE SET
+         count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+         reset_at = CASE WHEN rate_limits.reset_at <= ? THEN ? ELSE rate_limits.reset_at END
+       RETURNING count`
+    )
+    .bind(bucket, resetAt, now, now, resetAt)
+    .first<{ count: number }>();
+  const count = Number(row?.count ?? 0);
+  return count <= limit;
 }
 
-export async function recordRateLimitFailureKV(
-  kv: KVNamespace,
-  key: string,
-  windowSec = 300
-): Promise<void> {
-  const ttl = Math.max(60, windowSec);
-  const raw = await kv.get(RL_PREFIX + key);
-  const now = Date.now();
-  let count = 1;
-  let reset = now + ttl * 1000;
-  if (raw) {
-    try {
-      const prev = JSON.parse(raw) as { count?: number; reset?: number };
-      if (typeof prev.reset === "number" && prev.reset > now && typeof prev.count === "number") {
-        count = prev.count + 1;
-        reset = prev.reset;
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  const remSec = Math.max(60, Math.ceil((reset - now) / 1000));
-  await kv.put(RL_PREFIX + key, JSON.stringify({ count, reset }), { expirationTtl: remSec });
+/** 操作成功后清空该 bucket 的尝试计数。 */
+export async function clearRateLimitD1(db: D1Database, bucket: string): Promise<void> {
+  await db.prepare("DELETE FROM rate_limits WHERE bucket = ?").bind(bucket).run();
 }

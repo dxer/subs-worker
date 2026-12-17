@@ -2,17 +2,21 @@ import type { Env } from "./types";
 
 export const SESSION_COOKIE = "subs_session";
 const SESSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 天
-const SESSION_PREFIX = "sess:";
-const CRED_KEY = "auth:credentials";
 // Workers 的 WebCrypto PBKDF2 上限为 100000 次迭代，超出会抛错。
 const PBKDF2_ITERATIONS = 100_000;
 
 export interface Credentials {
+  id: number;
   username: string;
   salt: string; // base64
   hash: string; // base64
   iterations: number;
   createdAt: number;
+}
+
+export interface AuthUser {
+  id: number;
+  username: string;
 }
 
 export function timingSafeEqual(a: string, b: string): boolean {
@@ -51,50 +55,95 @@ async function hashPassword(password: string, salt: Uint8Array, iterations: numb
   return bytesToB64(new Uint8Array(bits));
 }
 
-/* ----------------------------- 凭据（存 KV） ----------------------------- */
+/* ----------------------------- 凭据（存 D1 users 表） ----------------------------- */
+
+interface UserRow {
+  id: number;
+  username: string;
+  salt: string;
+  hash: string;
+  iterations: number;
+  created_at: number;
+}
 
 export async function getCredentials(env: Env): Promise<Credentials | null> {
-  const raw = await env.SUBS.get(CRED_KEY);
-  if (!raw) return null;
-  try {
-    const c = JSON.parse(raw);
-    if (
-      c &&
-      typeof c.username === "string" &&
-      typeof c.salt === "string" &&
-      typeof c.hash === "string" &&
-      typeof c.iterations === "number"
-    ) {
-      return c as Credentials;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  const row = await env.SUBS.prepare(
+    "SELECT id, username, salt, hash, iterations, created_at FROM users ORDER BY id LIMIT 1"
+  ).first<UserRow>();
+  if (!row) return null;
+  return {
+    id: row.id,
+    username: row.username,
+    salt: row.salt,
+    hash: row.hash,
+    iterations: row.iterations,
+    createdAt: row.created_at,
+  };
 }
 
 export async function hasCredentials(env: Env): Promise<boolean> {
-  return (await getCredentials(env)) !== null;
+  const row = await env.SUBS.prepare("SELECT 1 AS ok FROM users LIMIT 1").first<{ ok: number }>();
+  return row !== null;
 }
 
-export async function saveCredentials(env: Env, username: string, password: string): Promise<void> {
+/**
+ * 首次初始化：单条 INSERT ... WHERE NOT EXISTS 原子完成；
+ * 并发或重复初始化时只有第一个请求会写入，其余返回 null（→ 409）。
+ */
+export async function createInitialUser(
+  env: Env,
+  username: string,
+  password: string
+): Promise<AuthUser | null> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const hash = await hashPassword(password, salt, PBKDF2_ITERATIONS);
-  const cred: Credentials = {
-    username,
-    salt: bytesToB64(salt),
-    hash,
-    iterations: PBKDF2_ITERATIONS,
-    createdAt: Date.now(),
-  };
-  await env.SUBS.put(CRED_KEY, JSON.stringify(cred));
+  const now = Date.now();
+  const res = await env.SUBS.prepare(
+    `INSERT INTO users (username, salt, hash, iterations, created_at, updated_at)
+     SELECT ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM users)`
+  )
+    .bind(username, bytesToB64(salt), hash, PBKDF2_ITERATIONS, now, now)
+    .run();
+  const changes = Number(res.meta?.changes ?? 0);
+  if (changes < 1) return null;
+  const id = Number(res.meta?.last_row_id ?? 0);
+  if (!id) {
+    const row = await env.SUBS.prepare("SELECT id FROM users ORDER BY id LIMIT 1").first<{ id: number }>();
+    if (!row) return null;
+    return { id: row.id, username };
+  }
+  return { id, username };
 }
 
-export async function verifyCredentials(env: Env, username: string, password: string): Promise<boolean> {
+/** 更新凭据并吊销该用户全部会话（事务内完成）。 */
+export async function updateCredentials(
+  env: Env,
+  userId: number,
+  username: string,
+  password: string
+): Promise<void> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await hashPassword(password, salt, PBKDF2_ITERATIONS);
+  const now = Date.now();
+  await env.SUBS.batch([
+    env.SUBS.prepare(
+      "UPDATE users SET username = ?, salt = ?, hash = ?, iterations = ?, updated_at = ? WHERE id = ?"
+    ).bind(username, bytesToB64(salt), hash, PBKDF2_ITERATIONS, now, userId),
+    env.SUBS.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
+  ]);
+}
+
+export async function verifyCredentials(
+  env: Env,
+  username: string,
+  password: string
+): Promise<AuthUser | null> {
   const cred = await getCredentials(env);
-  if (!cred) return false;
+  if (!cred) return null;
   const hash = await hashPassword(password, b64ToBytes(cred.salt), cred.iterations);
-  return timingSafeEqual(username, cred.username) && timingSafeEqual(hash, cred.hash);
+  if (!timingSafeEqual(username, cred.username) || !timingSafeEqual(hash, cred.hash)) return null;
+  return { id: cred.id, username: cred.username };
 }
 
 export async function verifyUserPassword(cred: Credentials, password: string): Promise<boolean> {
@@ -102,12 +151,7 @@ export async function verifyUserPassword(cred: Credentials, password: string): P
   return timingSafeEqual(hash, cred.hash);
 }
 
-/** 忘记密码时清除凭据，下次访问会重新进入初始化。 */
-export async function resetCredentials(env: Env): Promise<void> {
-  await env.SUBS.delete(CRED_KEY);
-}
-
-/* ----------------------------- KV 会话（可吊销） ----------------------------- */
+/* ----------------------------- D1 会话（可吊销） ----------------------------- */
 
 function newSessionId(): string {
   const bytes = new Uint8Array(32);
@@ -121,31 +165,38 @@ export function isValidSessionId(id: string): boolean {
   return /^[a-f0-9]{64}$/.test(id);
 }
 
-export async function createSession(env: Env, user: string): Promise<string> {
+export async function createSession(env: Env, userId: number): Promise<string> {
   const id = newSessionId();
-  await env.SUBS.put(
-    SESSION_PREFIX + id,
-    JSON.stringify({ u: user, exp: Date.now() + SESSION_TTL_SEC * 1000 }),
-    { expirationTtl: SESSION_TTL_SEC }
-  );
+  const now = Date.now();
+  await env.SUBS.prepare(
+    "INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)"
+  )
+    .bind(id, userId, now + SESSION_TTL_SEC * 1000, now)
+    .run();
   return id;
 }
 
-export async function verifySession(env: Env, id: string): Promise<string | null> {
+export async function verifySession(env: Env, id: string): Promise<AuthUser | null> {
   if (!isValidSessionId(id)) return null;
-  const raw = await env.SUBS.get(SESSION_PREFIX + id);
-  if (!raw) return null;
-  try {
-    const data = JSON.parse(raw);
-    if (typeof data.exp !== "number" || Date.now() > data.exp) return null;
-    return typeof data.u === "string" ? data.u : null;
-  } catch {
+  const row = await env.SUBS.prepare(
+    `SELECT s.user_id AS user_id, s.expires_at AS expires_at, u.username AS username
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.id = ?`
+  )
+    .bind(id)
+    .first<{ user_id: number; expires_at: number; username: string }>();
+  if (!row) return null;
+  if (Date.now() > row.expires_at) {
+    await env.SUBS.prepare("DELETE FROM sessions WHERE id = ?").bind(id).run();
     return null;
   }
+  return { id: row.user_id, username: row.username };
 }
 
 export async function destroySession(env: Env, id: string): Promise<void> {
-  if (isValidSessionId(id)) await env.SUBS.delete(SESSION_PREFIX + id);
+  if (isValidSessionId(id)) {
+    await env.SUBS.prepare("DELETE FROM sessions WHERE id = ?").bind(id).run();
+  }
 }
 
 /* ----------------------------- Cookie & CSRF ----------------------------- */

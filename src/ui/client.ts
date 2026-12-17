@@ -1030,6 +1030,23 @@ export const UI_CLIENT_JS = `(function(){
     }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; });
   });
 
+  $('migrateKvBtn').addEventListener('click', function(){
+    var msg = $('backupMsg');
+    if(!confirm('确认把旧 KV 中的订阅源、组合订阅与遗留链接迁移到当前数据库？')) return;
+    msg.textContent = '迁移中…'; msg.className = 'msg';
+    api('/api/migrate-kv', { method: 'POST' }).then(function(res){
+      SOURCE_NODES = {};
+      SEL = {};
+      loadSources();
+      loadCombos();
+      msg.textContent = '迁移完成：' + res.sources + ' 个订阅，' + res.combos + ' 个组合，' + res.legacySubs + ' 个旧链接';
+      msg.className = 'msg ok';
+    }).catch(function(e){
+      msg.textContent = (e && e.message) || '迁移失败';
+      msg.className = 'msg err';
+    });
+  });
+
   $('importBtn').addEventListener('click', function(){
     var msg = $('backupMsg');
     var fileInput = $('importFile');

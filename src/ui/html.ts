@@ -181,6 +181,12 @@ export const UI_HTML = `<!doctype html>
         <span id="backupMsg" class="msg"></span>
       </div>
     </div>
+    <div class="section-sep">
+      <p class="muted">旧版 KV 数据迁移：如已绑定旧 KV（LEGACY_KV），可把旧订阅源、组合订阅与遗留链接一次性迁入当前数据库（可重复执行）。</p>
+      <div class="row">
+        <button id="migrateKvBtn" type="button">从旧 KV 迁移</button>
+      </div>
+    </div>
   </div>
 </div>
 

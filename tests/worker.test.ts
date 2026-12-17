@@ -4,12 +4,12 @@ import worker from "../src/index";
 import { parseContent, b64encode } from "../src/parse";
 import { buildClash, buildClashProvider, buildSingbox, buildBase64 } from "../src/generate";
 import { validateRemoteUrl, HttpError } from "../src/security";
+import { resetSchemaCacheForTests } from "../src/db";
 import type { Env } from "../src/types";
+import { SqliteD1 } from "./d1-shim";
 
-class MemoryKV {
-  private map = new Map<string, string>();
-  public listCalls = 0;
-
+class LocalKV {
+  public map = new Map<string, string>();
   async get(key: string): Promise<string | null> {
     return this.map.has(key) ? this.map.get(key)! : null;
   }
@@ -19,24 +19,28 @@ class MemoryKV {
   async delete(key: string): Promise<void> {
     this.map.delete(key);
   }
-  async list(opts?: { prefix?: string }): Promise<{ keys: { name: string }[] }> {
-    this.listCalls++;
+  async list(opts?: { prefix?: string; cursor?: string }): Promise<{
+    keys: { name: string }[];
+    list_complete: boolean;
+    cursor?: string;
+  }> {
     const prefix = opts?.prefix || "";
     const keys: { name: string }[] = [];
-    for (const k of this.map.keys()) {
+    for (const k of Array.from(this.map.keys()).sort()) {
       if (k.startsWith(prefix)) keys.push({ name: k });
     }
-    return { keys };
+    return { keys, list_complete: true };
   }
 }
 
 let nextTestIp = 1;
-function makeEnv(extra: Partial<Env> = {}): Env & { kv: MemoryKV; ip: string } {
-  const kv = new MemoryKV();
+function makeEnv(extra: Partial<Env> = {}): Env & { rawDb: SqliteD1; ip: string } {
+  resetSchemaCacheForTests();
+  const db = new SqliteD1();
   const ip = `198.51.100.${(nextTestIp++ % 250) + 1}`;
   return {
-    SUBS: kv as unknown as KVNamespace,
-    kv,
+    SUBS: db as unknown as D1Database,
+    rawDb: db,
     ip,
     ...extra,
   };
@@ -352,12 +356,10 @@ test("Sources, Combos, ETag, empty index stability, and Backup export/import", a
   assert.equal(backup.sources.length, 1);
   assert.equal(backup.combos.length, 1);
 
-  // 删除全部订阅后，idx:sources 保持已初始化空数组，不再触发 KV.list()
+  // 删除全部订阅后列表保持为空（无需索引重建）
   await req(env, `/api/sources/${s1.id}`, { method: "DELETE", token });
-  const listCallsBefore = env.kv.listCalls;
   res = await req(env, "/api/sources", { token });
   assert.deepEqual(await res.json(), []);
-  assert.equal(env.kv.listCalls, listCallsBefore);
 
   // 导入备份全量恢复
   res = await req(env, "/api/backup", {
@@ -371,13 +373,16 @@ test("Sources, Combos, ETag, empty index stability, and Backup export/import", a
 });
 
 test("500 internal error masking, /api/parse preview, and redirect SSRF protection", async () => {
-  const brokenKv = {
-    get: async () => {
-      throw new Error("secret internal kv stack info");
+  const brokenDb = {
+    prepare() {
+      throw new Error("secret internal d1 stack info");
     },
-  } as unknown as KVNamespace;
+    batch() {
+      throw new Error("secret internal d1 stack info");
+    },
+  } as unknown as D1Database;
   const errRes = await worker.fetch(new Request("https://subs.example.com/api/session"), {
-    SUBS: brokenKv,
+    SUBS: brokenDb,
   });
   assert.equal(errRes.status, 500);
   const errJson = (await errRes.json()) as { error: string };
@@ -572,4 +577,197 @@ test("QR SVG generator produces valid matrix with finder patterns and /app.js co
 
   const svg = qr.toSvg("https://subs.example.com/sub/abc", 200);
   assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+});
+
+test("D1 atomic setup: concurrent initialization lets only one user win", async () => {
+  const env = makeEnv();
+  const [a, b] = await Promise.all([
+    req(env, "/api/setup", {
+      method: "POST",
+      body: JSON.stringify({ username: "alice", password: "password123" }),
+    }),
+    req(env, "/api/setup", {
+      method: "POST",
+      body: JSON.stringify({ username: "bob", password: "password456" }),
+    }),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  const winner = a.status === 200 ? "alice" : "bob";
+  const loser = winner === "alice" ? "bob" : "alice";
+  const loserPass = loser === "alice" ? "password123" : "password456";
+
+  const session = await req(env, "/api/session");
+  const sessionJson = (await session.json()) as any;
+  assert.equal(sessionJson.needsSetup, false);
+  assert.equal(sessionJson.user, null);
+
+  const loginLoser = await req(env, "/api/login", {
+    method: "POST",
+    body: JSON.stringify({ username: loser, password: loserPass }),
+  });
+  assert.equal(loginLoser.status, 401);
+
+  const winnerPass = winner === "alice" ? "password123" : "password456";
+  const loginWinner = await req(env, "/api/login", {
+    method: "POST",
+    body: JSON.stringify({ username: winner, password: winnerPass }),
+  });
+  assert.equal(loginWinner.status, 200);
+});
+
+test("D1 sessions: logout revokes only that token; password change revokes all sessions", async () => {
+  const env = makeEnv();
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  const token1 = ((await setupRes.json()) as any).token as string;
+
+  const loginRes = await req(env, "/api/login", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  assert.equal(loginRes.status, 200);
+  const token2 = ((await loginRes.json()) as any).token as string;
+  assert.notEqual(token1, token2);
+
+  assert.equal((await req(env, "/api/sources", { token: token1 })).status, 200);
+  assert.equal((await req(env, "/api/sources", { token: token2 })).status, 200);
+
+  // 登出 token1 只吊销它自己
+  const logout = await req(env, "/api/logout", { method: "POST", token: token1 });
+  assert.equal(logout.status, 200);
+  assert.equal((await req(env, "/api/sources", { token: token1 })).status, 401);
+  assert.equal((await req(env, "/api/sources", { token: token2 })).status, 200);
+
+  // 改密吊销该用户全部会话（包括 token2）
+  const passed = await req(env, "/api/password", {
+    method: "POST",
+    token: token2,
+    body: JSON.stringify({ oldPassword: "password123", newPassword: "newpassword789" }),
+  });
+  assert.equal(passed.status, 200);
+  const token3 = ((await passed.json()) as any).token as string;
+  assert.equal((await req(env, "/api/sources", { token: token2 })).status, 401);
+  assert.equal((await req(env, "/api/sources", { token: token3 })).status, 200);
+});
+
+test("Legacy KV migration endpoint imports sources, combos and sub links idempotently", async () => {
+  const kv = new LocalKV();
+  const allNodes = parseContent(SAMPLE_URIS.join("\n")).nodes;
+  const now = Date.now() - 10_000;
+  kv.map.set(
+    "src:s1",
+    JSON.stringify({
+      id: "s1",
+      name: "Old Source",
+      type: "local",
+      nodes: allNodes,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  kv.map.set(
+    "combo:c1",
+    JSON.stringify({
+      id: "c1",
+      name: "Old Combo",
+      items: [{ sourceId: "s1", uris: [SAMPLE_URIS[0], SAMPLE_URIS[2]] }],
+      dedupe: false,
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  const legacyNode = parseContent(SAMPLE_URIS[3]).nodes;
+  kv.map.set(
+    "sub:legacy1",
+    JSON.stringify({ id: "legacy1", name: "legacy", createdAt: now, nodes: legacyNode })
+  );
+  kv.map.set(
+    "auth:credentials",
+    JSON.stringify({ username: "old", salt: "s", hash: "h", iterations: 100000, createdAt: now })
+  );
+
+  const env = makeEnv({ LEGACY_KV: kv as unknown as KVNamespace });
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  const token = ((await setupRes.json()) as any).token as string;
+
+  // 迁移前旧 /sub 链接仍可通过 LEGACY_KV 回退读取
+  assert.equal((await req(env, "/sub/legacy1?target=base64")).status, 200);
+
+  const mig = await req(env, "/api/migrate-kv", { method: "POST", token });
+  assert.equal(mig.status, 200);
+  const migJson = (await mig.json()) as any;
+  assert.equal(migJson.ok, true);
+  assert.equal(migJson.sources, 1);
+  assert.equal(migJson.combos, 1);
+  assert.equal(migJson.legacySubs, 1);
+  assert.equal(migJson.credentialsSkipped, true);
+
+  const sourcesRes = await req(env, "/api/sources", { token });
+  const sources = (await sourcesRes.json()) as any[];
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].id, "s1");
+  assert.equal(sources[0].name, "Old Source");
+  assert.equal(sources[0].nodeCount, 7);
+
+  const sourceDetailRes = await req(env, "/api/sources/s1", { token });
+  assert.equal(((await sourceDetailRes.json()) as any).nodes.length, 7);
+
+  const combosRes = await req(env, "/api/combos", { token });
+  const combos = (await combosRes.json()) as any[];
+  assert.equal(combos.length, 1);
+  assert.equal(combos[0].id, "c1");
+  assert.equal(combos[0].nodeCount, 2);
+  assert.equal((await req(env, "/sub/c1?target=clash-provider")).status, 200);
+  assert.equal((await req(env, "/sub/legacy1?target=base64")).status, 200);
+
+  // 重复迁移幂等，不产生重复记录 / 冲突
+  const again = await req(env, "/api/migrate-kv", { method: "POST", token });
+  assert.equal(again.status, 200);
+  assert.equal(((await (await req(env, "/api/sources", { token })).json()) as any[]).length, 1);
+  assert.equal(((await (await req(env, "/api/combos", { token })).json()) as any[]).length, 1);
+
+  // 未绑定 LEGACY_KV 时明确报错
+  const noKvEnv = makeEnv();
+  const ns = await req(noKvEnv, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  const nsToken = ((await ns.json()) as any).token as string;
+  const bad = await req(noKvEnv, "/api/migrate-kv", { method: "POST", token: nsToken });
+  assert.equal(bad.status, 400);
+});
+
+test("Login rate limit is consumed atomically and cleared on successful login", async () => {
+  const env = makeEnv();
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  assert.equal(setupRes.status, 200);
+
+  const ipHeaders = { "cf-connecting-ip": "203.0.113.88" };
+  const attempt = (password: string) =>
+    req(env, "/api/login", {
+      method: "POST",
+      headers: ipHeaders,
+      body: JSON.stringify({ username: "admin", password }),
+    });
+
+  for (let i = 0; i < 9; i++) {
+    assert.equal((await attempt("wrong-password")).status, 401);
+  }
+  // 第 10 次尝试仍是有效额度；成功后清空计数
+  assert.equal((await attempt("password123")).status, 200);
+
+  // 成功后重新拥有完整 10 次配额（若未清空，这里第 1 次就会 429）
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await attempt("wrong-password")).status, 401);
+  }
+  assert.equal((await attempt("password123")).status, 429);
 });

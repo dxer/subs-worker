@@ -1,18 +1,15 @@
 import type {
   BackupPayload,
+  ComboItem,
   ComboRecord,
   ComboRule,
   Env,
   ProxyNode,
+  ProxyType,
   SourceRecord,
+  SourceSummary,
   SubRecord,
 } from "./types";
-
-const SOURCE_PREFIX = "src:";
-const COMBO_PREFIX = "combo:";
-const LEGACY_PREFIX = "sub:";
-const IDX_SOURCES = "idx:sources";
-const IDX_COMBOS = "idx:combos";
 
 export function randomId(byteLen = 12): string {
   const bytes = new Uint8Array(byteLen);
@@ -22,134 +19,592 @@ export function randomId(byteLen = 12): string {
   return out;
 }
 
-/* ----------------------------- ID 索引 ----------------------------- */
+/* ----------------------------- SQL 小工具 ----------------------------- */
+
+function placeholders(n: number): string {
+  return Array.from({ length: n }, () => "?").join(",");
+}
+
+function chunks<T>(arr: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+/** 节点列表是否完全一致（按顺序比较 uri）；用于避免仅改名/刷新内容未变时重写全部节点行。 */
+export function sameNodeUris(a: ProxyNode[], b: ProxyNode[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.uri !== b[i]?.uri) return false;
+  }
+  return true;
+}
 
 /**
- * 读取索引；返回 null 表示索引从未初始化（区分于已初始化但为空的 []），
- * 避免删除全部项后回退到有缓存的 KV list() 导致已删项“复活”。
+ * 合并执行多组语句：每组（如一个订阅源的 source+nodes）保持在同一 batch 内原子执行，
+ * 同时把多个小组合并到较大的 batch 中，减少 D1 单次调用的查询次数（免费档上限 50 条）。
  */
-async function readIdsRaw(env: Env, key: string): Promise<string[] | null> {
-  const raw = await env.SUBS.get(key);
-  if (raw === null) return null;
-  try {
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
+export async function writeStatementGroups(
+  env: Env,
+  groups: D1PreparedStatement[][],
+  maxStatements = 500
+): Promise<void> {
+  let pending: D1PreparedStatement[] = [];
+  const flush = async () => {
+    if (pending.length === 0) return;
+    const batch = pending;
+    pending = [];
+    await env.SUBS.batch(batch);
+  };
+  for (const group of groups) {
+    if (!group || group.length === 0) continue;
+    if (pending.length > 0 && pending.length + group.length > maxStatements) await flush();
+    pending.push(...group);
   }
+  await flush();
 }
 
-async function writeIds(env: Env, key: string, ids: string[]): Promise<void> {
-  const uniq = Array.from(new Set(ids));
-  await env.SUBS.put(key, JSON.stringify(uniq));
-}
-
-async function ensureIds(env: Env, indexKey: string, prefix: string): Promise<string[]> {
-  const existing = await readIdsRaw(env, indexKey);
-  if (existing !== null) return existing;
-  // 兼容旧数据：仅在索引键从未创建（null）时用 list 初始化一次，空数组也落盘。
-  const listing = await env.SUBS.list({ prefix });
-  const ids = listing.keys.map((k) => k.name.slice(prefix.length));
-  await writeIds(env, indexKey, ids);
-  return ids;
-}
-
-export async function addSourceId(env: Env, id: string): Promise<void> {
-  const ids = await ensureIds(env, IDX_SOURCES, SOURCE_PREFIX);
-  if (!ids.includes(id)) {
-    await writeIds(env, IDX_SOURCES, [id, ...ids]);
+function dedupeNodes(nodes: ProxyNode[]): ProxyNode[] {
+  const seen = new Set<string>();
+  const out: ProxyNode[] = [];
+  for (const n of nodes) {
+    if (!n || typeof n.uri !== "string" || !n.uri || seen.has(n.uri)) continue;
+    seen.add(n.uri);
+    out.push(n);
   }
+  return out;
 }
 
-export async function removeSourceId(env: Env, id: string): Promise<void> {
-  const ids = await ensureIds(env, IDX_SOURCES, SOURCE_PREFIX);
-  const next = ids.filter((x) => x !== id);
-  if (next.length !== ids.length) await writeIds(env, IDX_SOURCES, next);
-}
-
-export async function addComboId(env: Env, id: string): Promise<void> {
-  const ids = await ensureIds(env, IDX_COMBOS, COMBO_PREFIX);
-  if (!ids.includes(id)) {
-    await writeIds(env, IDX_COMBOS, [id, ...ids]);
+function parseNodeRows(rows: { node_json?: string }[]): ProxyNode[] {
+  const out: ProxyNode[] = [];
+  for (const row of rows) {
+    if (!row?.node_json) continue;
+    try {
+      const node = JSON.parse(row.node_json) as ProxyNode;
+      if (node && typeof node.uri === "string" && node.uri) out.push(node);
+    } catch {
+      /* skip corrupted row */
+    }
   }
+  return out;
 }
 
-export async function removeComboId(env: Env, id: string): Promise<void> {
-  const ids = await ensureIds(env, IDX_COMBOS, COMBO_PREFIX);
-  const next = ids.filter((x) => x !== id);
-  if (next.length !== ids.length) await writeIds(env, IDX_COMBOS, next);
+async function resolveUserId(env: Env, userId?: number): Promise<number> {
+  if (typeof userId === "number" && userId > 0) return userId;
+  const row = await env.SUBS.prepare("SELECT id FROM users ORDER BY id LIMIT 1").first<{ id: number }>();
+  return row?.id ?? 1;
 }
 
 /* ----------------------------- 订阅源 ----------------------------- */
 
+interface SourceRow {
+  id: string;
+  user_id: number;
+  name: string;
+  type: string;
+  url: string | null;
+  node_count: number;
+  last_error: string | null;
+  last_fetched_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+const SOURCE_COLUMNS =
+  "id, user_id, name, type, url, node_count, last_error, last_fetched_at, created_at, updated_at";
+
+function rowToSummary(row: SourceRow): SourceSummary {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type === "online" ? "online" : "local",
+    ...(row.url ? { url: row.url } : {}),
+    nodeCount: Number(row.node_count) || 0,
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+    ...(row.last_error ? { lastError: row.last_error } : {}),
+  };
+}
+
+function rowToRecord(row: SourceRow, nodes: ProxyNode[]): SourceRecord {
+  return {
+    id: row.id,
+    userId: Number(row.user_id),
+    name: row.name,
+    type: row.type === "online" ? "online" : "local",
+    ...(row.url ? { url: row.url } : {}),
+    nodes,
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+    ...(row.last_fetched_at ? { lastFetchedAt: Number(row.last_fetched_at) } : {}),
+    ...(row.last_error ? { lastError: row.last_error } : {}),
+  };
+}
+
+export function buildSourceStatements(
+  db: D1Database,
+  rec: SourceRecord,
+  userId: number
+): D1PreparedStatement[] {
+  const nodes = dedupeNodes(rec.nodes);
+  const now = rec.updatedAt || Date.now();
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO sources (id, user_id, name, type, url, node_count, last_error, last_fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           type = excluded.type,
+           url = excluded.url,
+           node_count = excluded.node_count,
+           last_error = excluded.last_error,
+           last_fetched_at = COALESCE(excluded.last_fetched_at, sources.last_fetched_at),
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        rec.id,
+        userId,
+        rec.name,
+        rec.type === "online" ? "online" : "local",
+        rec.url ?? null,
+        nodes.length,
+        rec.lastError ?? null,
+        rec.lastFetchedAt ?? null,
+        rec.createdAt || now,
+        now
+      ),
+    db.prepare("DELETE FROM nodes WHERE source_id = ?").bind(rec.id),
+  ];
+  nodes.forEach((node, index) => {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO nodes (source_id, uri, node_id, position, type, name, server, port, node_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          rec.id,
+          node.uri,
+          node.id || "",
+          index,
+          node.type,
+          node.name || "",
+          node.server || "",
+          Number(node.port) || 0,
+          JSON.stringify(node)
+        )
+    );
+  });
+  return stmts;
+}
+
+/** 原子写入订阅源与其全部节点（source + nodes 在同一 batch 内）。 */
 export async function saveSource(env: Env, rec: SourceRecord): Promise<void> {
-  await env.SUBS.put(SOURCE_PREFIX + rec.id, JSON.stringify(rec));
+  rec.nodes = dedupeNodes(rec.nodes);
+  const userId = await resolveUserId(env, rec.userId);
+  await env.SUBS.batch(buildSourceStatements(env.SUBS, rec, userId));
+}
+
+/** 仅更新订阅源元信息，不重写节点表（节点 uri 未变化时使用）。 */
+export async function updateSourceMeta(env: Env, rec: SourceRecord): Promise<void> {
+  const now = rec.updatedAt || Date.now();
+  await env.SUBS.prepare(
+    `UPDATE sources SET name = ?, type = ?, url = ?, last_error = ?,
+       last_fetched_at = COALESCE(?, last_fetched_at), updated_at = ?
+     WHERE id = ?`
+  )
+    .bind(
+      rec.name,
+      rec.type === "online" ? "online" : "local",
+      rec.url ?? null,
+      rec.lastError ?? null,
+      rec.lastFetchedAt ?? null,
+      now,
+      rec.id
+    )
+    .run();
 }
 
 export async function getSource(env: Env, id: string): Promise<SourceRecord | null> {
-  const raw = await env.SUBS.get(SOURCE_PREFIX + id);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as SourceRecord;
-  } catch {
-    return null;
+  const [srcRes, nodeRes] = await env.SUBS.batch([
+    env.SUBS.prepare(`SELECT ${SOURCE_COLUMNS} FROM sources WHERE id = ?`).bind(id),
+    env.SUBS.prepare("SELECT node_json FROM nodes WHERE source_id = ? ORDER BY position").bind(id),
+  ]);
+  const row = ((srcRes.results ?? []) as SourceRow[])[0];
+  if (!row) return null;
+  const nodes = parseNodeRows((nodeRes.results ?? []) as { node_json: string }[]);
+  return rowToRecord(row, nodes);
+}
+
+/** 订阅列表摘要：单条查询，不读取节点数据。 */
+export async function listSources(env: Env, userId?: number): Promise<SourceSummary[]> {
+  const sql = `SELECT ${SOURCE_COLUMNS} FROM sources ${
+    userId ? "WHERE user_id = ?" : ""
+  } ORDER BY created_at DESC`;
+  const stmt = userId ? env.SUBS.prepare(sql).bind(userId) : env.SUBS.prepare(sql);
+  const res = await stmt.all<SourceRow>();
+  return ((res.results ?? []) as SourceRow[]).map(rowToSummary);
+}
+
+/** 读取订阅源及其节点明细（备份、批量刷新、动态规则用）。 */
+export async function listSourcesFull(env: Env, userId?: number): Promise<SourceRecord[]> {
+  const srcSql = `SELECT ${SOURCE_COLUMNS} FROM sources ${
+    userId ? "WHERE user_id = ?" : ""
+  } ORDER BY created_at DESC`;
+  const nodeSql = userId
+    ? `SELECT n.source_id AS source_id, n.node_json AS node_json
+       FROM nodes n JOIN sources s ON s.id = n.source_id
+       WHERE s.user_id = ? ORDER BY n.source_id, n.position`
+    : "SELECT source_id, node_json FROM nodes ORDER BY source_id, position";
+  const [srcRes, nodeRes] = await env.SUBS.batch([
+    userId ? env.SUBS.prepare(srcSql).bind(userId) : env.SUBS.prepare(srcSql),
+    userId ? env.SUBS.prepare(nodeSql).bind(userId) : env.SUBS.prepare(nodeSql),
+  ]);
+  const rows = (srcRes.results ?? []) as SourceRow[];
+  if (rows.length === 0) return [];
+  const nodesBySource = new Map<string, ProxyNode[]>();
+  for (const nr of (nodeRes.results ?? []) as { source_id: string; node_json: string }[]) {
+    let list = nodesBySource.get(nr.source_id);
+    if (!list) {
+      list = [];
+      nodesBySource.set(nr.source_id, list);
+    }
+    try {
+      const node = JSON.parse(nr.node_json) as ProxyNode;
+      if (node && typeof node.uri === "string") list.push(node);
+    } catch {
+      /* skip corrupted row */
+    }
   }
+  return rows.map((row) => rowToRecord(row, nodesBySource.get(row.id) ?? []));
 }
 
-export async function listSources(env: Env): Promise<SourceRecord[]> {
-  const ids = await ensureIds(env, IDX_SOURCES, SOURCE_PREFIX);
-  if (ids.length === 0) return [];
-  const records = await Promise.all(ids.map((id) => getSource(env, id)));
-  // 不在读取时回写索引，防止 KV 最终一致性把刚创建尚未可读的 ID 误删
-  const list = records.filter((r): r is SourceRecord => r !== null);
-  return list.sort((a, b) => b.createdAt - a.createdAt);
+/** 按 id 批量读取订阅源及其节点（每批 50 个 id，避免超出 100 个绑定参数上限）。 */
+export async function getSourcesByIds(
+  env: Env,
+  ids: string[],
+  userId?: number
+): Promise<SourceRecord[]> {
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  if (unique.length === 0) return [];
+  const out: SourceRecord[] = [];
+  for (const group of chunks(unique, 50)) {
+    const ph = placeholders(group.length);
+    const ownerParam = userId !== undefined ? [userId] : [];
+    const srcSql = `SELECT ${SOURCE_COLUMNS} FROM sources WHERE id IN (${ph})${
+      userId !== undefined ? " AND user_id = ?" : ""
+    }`;
+    const nodeSql = `SELECT source_id, node_json FROM nodes WHERE source_id IN (${ph})${
+      userId !== undefined ? " AND source_id IN (SELECT id FROM sources WHERE user_id = ?)" : ""
+    } ORDER BY source_id, position`;
+    const [srcRes, nodeRes] = await env.SUBS.batch([
+      env.SUBS.prepare(srcSql).bind(...group, ...ownerParam),
+      env.SUBS.prepare(nodeSql).bind(...group, ...ownerParam),
+    ]);
+    const nodesBySource = new Map<string, ProxyNode[]>();
+    for (const nr of (nodeRes.results ?? []) as { source_id: string; node_json: string }[]) {
+      let list = nodesBySource.get(nr.source_id);
+      if (!list) {
+        list = [];
+        nodesBySource.set(nr.source_id, list);
+      }
+      try {
+        const node = JSON.parse(nr.node_json) as ProxyNode;
+        if (node && typeof node.uri === "string") list.push(node);
+      } catch {
+        /* skip corrupted row */
+      }
+    }
+    for (const row of (srcRes.results ?? []) as SourceRow[]) {
+      out.push(rowToRecord(row, nodesBySource.get(row.id) ?? []));
+    }
+  }
+  return out;
 }
 
-export async function deleteSource(env: Env, id: string): Promise<void> {
-  await env.SUBS.delete(SOURCE_PREFIX + id);
+export async function updateSourceError(
+  env: Env,
+  id: string,
+  message?: string
+): Promise<void> {
+  await env.SUBS.prepare("UPDATE sources SET last_error = ? WHERE id = ?")
+    .bind(message ?? null, id)
+    .run();
+}
+
+export async function deleteSource(env: Env, id: string, userId?: number): Promise<void> {
+  if (userId !== undefined) {
+    const existing = await getSource(env, id);
+    if (!existing || existing.userId !== userId) return;
+  }
+  await env.SUBS.batch([
+    env.SUBS.prepare("DELETE FROM nodes WHERE source_id = ?").bind(id),
+    env.SUBS.prepare("DELETE FROM sources WHERE id = ?").bind(id),
+  ]);
 }
 
 /* ----------------------------- 组合订阅 ----------------------------- */
 
+interface ComboRow {
+  id: string;
+  user_id: number;
+  name: string;
+  dedupe: number;
+  enabled: number;
+  node_count: number;
+  missing_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface ComboItemRow {
+  combo_id: string;
+  group_pos: number;
+  source_id: string;
+  uri: string;
+}
+
+interface ComboRuleRow {
+  combo_id: string;
+  source_id: string;
+  include: string | null;
+  exclude: string | null;
+  types: string | null;
+}
+
+const COMBO_COLUMNS =
+  "id, user_id, name, dedupe, enabled, node_count, missing_count, created_at, updated_at";
+
+function parseRuleRow(row: ComboRuleRow): ComboRule {
+  const rule: ComboRule = { sourceId: row.source_id };
+  if (row.include) rule.include = row.include;
+  if (row.exclude) rule.exclude = row.exclude;
+  if (row.types) {
+    try {
+      const types = JSON.parse(row.types);
+      if (Array.isArray(types) && types.length > 0) rule.types = types as ProxyType[];
+    } catch {
+      /* ignore malformed types */
+    }
+  }
+  return rule;
+}
+
+function buildCombo(
+  row: ComboRow,
+  itemRows: ComboItemRow[],
+  ruleRows: ComboRuleRow[]
+): ComboRecord {
+  const itemsByCombo = new Map<string, ComboItem[]>();
+  const lastGroup = new Map<string, { pos: number; item: ComboItem }>();
+  for (const ir of itemRows) {
+    if (ir.combo_id !== row.id) continue;
+    let groups = itemsByCombo.get(ir.combo_id);
+    if (!groups) {
+      groups = [];
+      itemsByCombo.set(ir.combo_id, groups);
+    }
+    let lg = lastGroup.get(ir.combo_id);
+    if (!lg || lg.pos !== ir.group_pos) {
+      const item: ComboItem = { sourceId: ir.source_id, uris: [] };
+      groups.push(item);
+      lg = { pos: ir.group_pos, item };
+      lastGroup.set(ir.combo_id, lg);
+    }
+    lg.item.uris.push(ir.uri);
+  }
+  const rules = ruleRows.filter((r) => r.combo_id === row.id).map(parseRuleRow);
+  const dedupe = Boolean(row.dedupe);
+  return {
+    id: row.id,
+    userId: Number(row.user_id),
+    name: row.name,
+    items: itemsByCombo.get(row.id) ?? [],
+    ...(rules.length ? { rules } : {}),
+    dedupe,
+    enabled: Boolean(row.enabled),
+    nodeCount: Number(row.node_count) || 0,
+    missingCount: Number(row.missing_count) || 0,
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+export function buildComboStatements(
+  db: D1Database,
+  rec: ComboRecord,
+  userId: number
+): D1PreparedStatement[] {
+  const stmts: D1PreparedStatement[] = [];
+  const now = rec.updatedAt || Date.now();
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           dedupe = excluded.dedupe,
+           enabled = excluded.enabled,
+           node_count = excluded.node_count,
+           missing_count = excluded.missing_count,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        rec.id,
+        userId,
+        rec.name,
+        rec.dedupe ? 1 : 0,
+        rec.enabled === false ? 0 : 1,
+        rec.nodeCount ?? 0,
+        rec.missingCount ?? 0,
+        rec.createdAt || now,
+        now
+      )
+  );
+  stmts.push(db.prepare("DELETE FROM combo_items WHERE combo_id = ?").bind(rec.id));
+  rec.items.forEach((item, groupPos) => {
+    item.uris.forEach((uri, uriPos) => {
+      stmts.push(
+        db
+          .prepare(
+            "INSERT INTO combo_items (combo_id, group_pos, source_id, uri, uri_pos) VALUES (?, ?, ?, ?, ?)"
+          )
+          .bind(rec.id, groupPos, item.sourceId, uri, uriPos)
+      );
+    });
+  });
+  stmts.push(db.prepare("DELETE FROM combo_rules WHERE combo_id = ?").bind(rec.id));
+  (rec.rules || []).forEach((rule, idx) => {
+    stmts.push(
+      db
+        .prepare(
+          "INSERT INTO combo_rules (combo_id, position, source_id, include, exclude, types) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .bind(
+          rec.id,
+          idx,
+          rule.sourceId,
+          rule.include ?? null,
+          rule.exclude ?? null,
+          rule.types && rule.types.length ? JSON.stringify(rule.types) : null
+        )
+    );
+  });
+  return stmts;
+}
+
+/** 原子写入组合订阅及 items / rules（同一 batch）。 */
 export async function saveCombo(env: Env, rec: ComboRecord): Promise<void> {
-  await env.SUBS.put(COMBO_PREFIX + rec.id, JSON.stringify(rec));
+  const userId = await resolveUserId(env, rec.userId);
+  await env.SUBS.batch(buildComboStatements(env.SUBS, rec, userId));
+}
+
+/** 仅切换启用状态（单条 UPDATE，不重写 items/rules）。 */
+export async function setComboEnabled(
+  env: Env,
+  id: string,
+  enabled?: boolean,
+  userId?: number
+): Promise<ComboRecord | null> {
+  const existing = await getCombo(env, id);
+  if (!existing || (userId !== undefined && existing.userId !== userId)) return null;
+  const nextEnabled = enabled === undefined ? existing.enabled === false : enabled;
+  const now = Date.now();
+  await env.SUBS.prepare("UPDATE combos SET enabled = ?, updated_at = ? WHERE id = ?")
+    .bind(nextEnabled ? 1 : 0, now, id)
+    .run();
+  return { ...existing, enabled: nextEnabled, updatedAt: now };
 }
 
 export async function getCombo(env: Env, id: string): Promise<ComboRecord | null> {
-  const raw = await env.SUBS.get(COMBO_PREFIX + id);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as ComboRecord;
-  } catch {
-    return null;
-  }
+  const [cRes, iRes, rRes] = await env.SUBS.batch([
+    env.SUBS.prepare(`SELECT ${COMBO_COLUMNS} FROM combos WHERE id = ?`).bind(id),
+    env.SUBS.prepare(
+      "SELECT combo_id, group_pos, source_id, uri FROM combo_items WHERE combo_id = ? ORDER BY group_pos, uri_pos"
+    ).bind(id),
+    env.SUBS.prepare(
+      "SELECT combo_id, source_id, include, exclude, types FROM combo_rules WHERE combo_id = ? ORDER BY position"
+    ).bind(id),
+  ]);
+  const row = ((cRes.results ?? []) as ComboRow[])[0];
+  if (!row) return null;
+  return buildCombo(
+    row,
+    (iRes.results ?? []) as ComboItemRow[],
+    (rRes.results ?? []) as ComboRuleRow[]
+  );
 }
 
-export async function listCombos(env: Env): Promise<ComboRecord[]> {
-  const ids = await ensureIds(env, IDX_COMBOS, COMBO_PREFIX);
-  if (ids.length === 0) return [];
-  const records = await Promise.all(ids.map((id) => getCombo(env, id)));
-  const list = records.filter((r): r is ComboRecord => r !== null);
-  return list.sort((a, b) => b.createdAt - a.createdAt);
+export async function listCombos(env: Env, userId?: number): Promise<ComboRecord[]> {
+  const where = userId ? "WHERE user_id = ?" : "";
+  const comboSql = `SELECT ${COMBO_COLUMNS} FROM combos ${where} ORDER BY created_at DESC`;
+  const itemSql = `SELECT ci.combo_id AS combo_id, ci.group_pos AS group_pos, ci.source_id AS source_id, ci.uri AS uri
+    FROM combo_items ci JOIN combos c ON c.id = ci.combo_id ${
+      userId ? "WHERE c.user_id = ?" : ""
+    } ORDER BY ci.combo_id, ci.group_pos, ci.uri_pos`;
+  const ruleSql = `SELECT cr.combo_id AS combo_id, cr.source_id AS source_id, cr.include AS include, cr.exclude AS exclude, cr.types AS types
+    FROM combo_rules cr JOIN combos c ON c.id = cr.combo_id ${
+      userId ? "WHERE c.user_id = ?" : ""
+    } ORDER BY cr.combo_id, cr.position`;
+  const [cRes, iRes, rRes] = await env.SUBS.batch([
+    userId ? env.SUBS.prepare(comboSql).bind(userId) : env.SUBS.prepare(comboSql),
+    userId ? env.SUBS.prepare(itemSql).bind(userId) : env.SUBS.prepare(itemSql),
+    userId ? env.SUBS.prepare(ruleSql).bind(userId) : env.SUBS.prepare(ruleSql),
+  ]);
+  const rows = (cRes.results ?? []) as ComboRow[];
+  if (rows.length === 0) return [];
+  const itemRows = (iRes.results ?? []) as ComboItemRow[];
+  const ruleRows = (rRes.results ?? []) as ComboRuleRow[];
+  return rows.map((row) => buildCombo(row, itemRows, ruleRows));
 }
 
-export async function deleteCombo(env: Env, id: string): Promise<void> {
-  await env.SUBS.delete(COMBO_PREFIX + id);
+export async function deleteCombo(env: Env, id: string, userId?: number): Promise<void> {
+  const cond = userId !== undefined ? "id = ? AND user_id = ?" : "id = ?";
+  const params = userId !== undefined ? [id, userId] : [id];
+  await env.SUBS.batch([
+    env.SUBS.prepare(
+      `DELETE FROM combo_items WHERE combo_id IN (SELECT id FROM combos WHERE ${cond})`
+    ).bind(...params),
+    env.SUBS.prepare(
+      `DELETE FROM combo_rules WHERE combo_id IN (SELECT id FROM combos WHERE ${cond})`
+    ).bind(...params),
+    env.SUBS.prepare(`DELETE FROM combos WHERE ${cond}`).bind(...params),
+  ]);
 }
 
-export async function rotateComboId(env: Env, oldId: string): Promise<ComboRecord | null> {
-  const old = await getCombo(env, oldId);
-  if (!old) return null;
+export async function rotateComboId(
+  env: Env,
+  oldId: string,
+  userId?: number
+): Promise<ComboRecord | null> {
+  const existing = await getCombo(env, oldId);
+  if (!existing || (userId !== undefined && existing.userId !== userId)) return null;
   const newId = randomId();
-  const next: ComboRecord = { ...old, id: newId, updatedAt: Date.now() };
-  await saveCombo(env, next);
-  const ids = await ensureIds(env, IDX_COMBOS, COMBO_PREFIX);
-  const replaced = ids.map((x) => (x === oldId ? newId : x));
-  if (!replaced.includes(newId)) replaced.unshift(newId);
-  await writeIds(env, IDX_COMBOS, replaced);
-  await deleteCombo(env, oldId);
-  return next;
+  const now = Date.now();
+  await env.SUBS.batch([
+    env.SUBS.prepare(
+      `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, created_at, updated_at)
+       SELECT ?, user_id, name, dedupe, enabled, node_count, missing_count, created_at, ?
+       FROM combos WHERE id = ?`
+    ).bind(newId, now, oldId),
+    env.SUBS.prepare(
+      `INSERT INTO combo_items (combo_id, group_pos, source_id, uri, uri_pos)
+       SELECT ?, group_pos, source_id, uri, uri_pos FROM combo_items WHERE combo_id = ?`
+    ).bind(newId, oldId),
+    env.SUBS.prepare(
+      `INSERT INTO combo_rules (combo_id, position, source_id, include, exclude, types)
+       SELECT ?, position, source_id, include, exclude, types FROM combo_rules WHERE combo_id = ?`
+    ).bind(newId, oldId),
+    env.SUBS.prepare("DELETE FROM combo_items WHERE combo_id = ?").bind(oldId),
+    env.SUBS.prepare("DELETE FROM combo_rules WHERE combo_id = ?").bind(oldId),
+    env.SUBS.prepare("DELETE FROM combos WHERE id = ?").bind(oldId),
+  ]);
+  return getCombo(env, newId);
 }
+
+/* ----------------------------- 组合解析 ----------------------------- */
 
 export interface ResolvedCombo {
   nodes: ProxyNode[];
@@ -178,29 +633,13 @@ export function matchRuleNodes(nodes: ProxyNode[], rule: ComboRule): ProxyNode[]
   });
 }
 
-/** 并行读取所需订阅源并解析组合节点（手动选择 + 动态规则 + 可选去重）。 */
-export async function resolveComboDetails(env: Env, combo: ComboRecord): Promise<ResolvedCombo> {
+/** 纯内存解析：给定已加载的订阅源集合，算出手动选择 + 动态规则 + 可选去重后的节点。 */
+export function resolveComboWithSources(
+  combo: ComboRecord,
+  sourceMap: Map<string, SourceRecord>,
+  allSources: SourceRecord[]
+): ResolvedCombo {
   const rules = combo.rules || [];
-  const needAll = rules.some((r) => r.sourceId === "*");
-  const sourceMap = new Map<string, SourceRecord>();
-  let allSources: SourceRecord[] = [];
-
-  if (needAll) {
-    allSources = await listSources(env);
-    for (const s of allSources) sourceMap.set(s.id, s);
-  } else {
-    const idSet = new Set<string>();
-    for (const it of combo.items) if (it.sourceId) idSet.add(it.sourceId);
-    for (const r of rules) if (r.sourceId && r.sourceId !== "*") idSet.add(r.sourceId);
-    const uniqueIds = Array.from(idSet);
-    const fetched = await Promise.all(uniqueIds.map((id) => getSource(env, id)));
-    for (let i = 0; i < uniqueIds.length; i++) {
-      const src = fetched[i];
-      if (src) sourceMap.set(uniqueIds[i], src);
-    }
-    allSources = Array.from(sourceMap.values());
-  }
-
   const out: ProxyNode[] = [];
   const seenUri = new Set<string>();
   const seenEndpoint = new Set<string>();
@@ -236,20 +675,36 @@ export async function resolveComboDetails(env: Env, combo: ComboRecord): Promise
   }
 
   for (const rule of rules) {
-    const targets =
-      rule.sourceId === "*"
-        ? allSources
-        : sourceMap.has(rule.sourceId)
-          ? [sourceMap.get(rule.sourceId)!]
-          : [];
+    const targets = rule.sourceId === "*" ? allSources : sourceMap.has(rule.sourceId) ? [sourceMap.get(rule.sourceId)!] : [];
     for (const src of targets) {
-      for (const node of matchRuleNodes(src.nodes, rule)) {
-        pushNode(node);
-      }
+      for (const node of matchRuleNodes(src.nodes, rule)) pushNode(node);
     }
   }
 
   return { nodes: out, missingCount };
+}
+
+/** 并行批量读取所需订阅源并解析组合节点。 */
+export async function resolveComboDetails(env: Env, combo: ComboRecord): Promise<ResolvedCombo> {
+  const rules = combo.rules || [];
+  const needAll = rules.some((r) => r.sourceId === "*");
+  const sourceMap = new Map<string, SourceRecord>();
+  let allSources: SourceRecord[] = [];
+  const ownerId = combo.userId;
+
+  if (needAll) {
+    allSources = await listSourcesFull(env, ownerId);
+    for (const s of allSources) sourceMap.set(s.id, s);
+  } else {
+    const ids = new Set<string>();
+    for (const it of combo.items) if (it.sourceId) ids.add(it.sourceId);
+    for (const r of rules) if (r.sourceId && r.sourceId !== "*") ids.add(r.sourceId);
+    const fetched = await getSourcesByIds(env, Array.from(ids), ownerId);
+    for (const s of fetched) sourceMap.set(s.id, s);
+    allSources = fetched;
+  }
+
+  return resolveComboWithSources(combo, sourceMap, allSources);
 }
 
 export async function resolveComboNodes(env: Env, combo: ComboRecord): Promise<ProxyNode[]> {
@@ -257,7 +712,7 @@ export async function resolveComboNodes(env: Env, combo: ComboRecord): Promise<P
   return nodes;
 }
 
-/** 当订阅源变更或删除时，同步受影响组合的缓存 nodeCount 与 missingCount。 */
+/** 当订阅源变更或删除时，同步受影响组合的缓存 nodeCount 与 missingCount（按用户分组，各加载一次源节点）。 */
 export async function refreshAffectedComboCounts(env: Env, sourceId?: string): Promise<void> {
   const combos = await listCombos(env);
   const affected = sourceId
@@ -268,66 +723,95 @@ export async function refreshAffectedComboCounts(env: Env, sourceId?: string): P
       )
     : combos;
   if (affected.length === 0) return;
-  await Promise.all(
-    affected.map(async (c) => {
-      const { nodes, missingCount } = await resolveComboDetails(env, c);
+
+  const byUser = new Map<number | undefined, ComboRecord[]>();
+  for (const c of affected) {
+    const list = byUser.get(c.userId) ?? [];
+    list.push(c);
+    byUser.set(c.userId, list);
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  for (const [uid, list] of byUser) {
+    const allSources = await listSourcesFull(env, uid);
+    const sourceMap = new Map(allSources.map((s) => [s.id, s]));
+    for (const c of list) {
+      const { nodes, missingCount } = resolveComboWithSources(c, sourceMap, allSources);
       if (c.nodeCount !== nodes.length || c.missingCount !== missingCount) {
         c.nodeCount = nodes.length;
         c.missingCount = missingCount;
-        await saveCombo(env, c);
+        stmts.push(
+          env.SUBS.prepare("UPDATE combos SET node_count = ?, missing_count = ? WHERE id = ?").bind(
+            nodes.length,
+            missingCount,
+            c.id
+          )
+        );
       }
-    })
-  );
+    }
+  }
+  if (stmts.length > 0) await env.SUBS.batch(stmts);
 }
 
 /* ----------------------------- 备份导出 / 导入 ----------------------------- */
 
-export async function exportBackup(env: Env): Promise<BackupPayload> {
-  const [sources, combos] = await Promise.all([listSources(env), listCombos(env)]);
+export async function exportBackup(env: Env, userId?: number): Promise<BackupPayload> {
+  const [sources, combos] = await Promise.all([
+    listSourcesFull(env, userId),
+    listCombos(env, userId),
+  ]);
   return {
     version: 1,
     exportedAt: Date.now(),
-    sources,
-    combos,
+    sources: sources.map(({ userId: _userId, ...rest }) => rest),
+    combos: combos.map(({ userId: _userId, ...rest }) => rest),
   };
 }
 
+const IMPORT_STATEMENT_CHUNK = 500;
+
 export async function importBackup(
   env: Env,
+  userId: number,
   sources: SourceRecord[],
   combos: ComboRecord[],
   mode: "merge" | "replace"
 ): Promise<{ sourcesCount: number; combosCount: number }> {
+  const db = env.SUBS;
+  const groups: D1PreparedStatement[][] = [];
+
   if (mode === "replace") {
-    const [oldSources, oldCombos] = await Promise.all([listSources(env), listCombos(env)]);
     const newSourceIds = new Set(sources.map((s) => s.id));
     const newComboIds = new Set(combos.map((c) => c.id));
-    await Promise.all([
-      ...oldSources.filter((s) => !newSourceIds.has(s.id)).map((s) => deleteSource(env, s.id)),
-      ...oldCombos.filter((c) => !newComboIds.has(c.id)).map((c) => deleteCombo(env, c.id)),
+    const [oldSrcRes, oldComboRes] = await db.batch([
+      db.prepare("SELECT id FROM sources WHERE user_id = ?").bind(userId),
+      db.prepare("SELECT id FROM combos WHERE user_id = ?").bind(userId),
     ]);
+    const deleteStmts: D1PreparedStatement[] = [];
+    for (const row of (oldSrcRes.results ?? []) as { id: string }[]) {
+      if (!newSourceIds.has(row.id)) {
+        deleteStmts.push(db.prepare("DELETE FROM nodes WHERE source_id = ?").bind(row.id));
+        deleteStmts.push(db.prepare("DELETE FROM sources WHERE id = ?").bind(row.id));
+      }
+    }
+    for (const row of (oldComboRes.results ?? []) as { id: string }[]) {
+      if (!newComboIds.has(row.id)) {
+        deleteStmts.push(db.prepare("DELETE FROM combo_items WHERE combo_id = ?").bind(row.id));
+        deleteStmts.push(db.prepare("DELETE FROM combo_rules WHERE combo_id = ?").bind(row.id));
+        deleteStmts.push(db.prepare("DELETE FROM combos WHERE id = ?").bind(row.id));
+      }
+    }
+    for (const chunk of chunks(deleteStmts, 200)) groups.push(chunk);
   }
 
-  await Promise.all([
-    ...sources.map((s) => saveSource(env, s)),
-    ...combos.map((c) => saveCombo(env, c)),
-  ]);
-
-  if (mode === "replace") {
-    await Promise.all([
-      writeIds(env, IDX_SOURCES, sources.map((s) => s.id)),
-      writeIds(env, IDX_COMBOS, combos.map((c) => c.id)),
-    ]);
-  } else {
-    const [curSrcIds, curComboIds] = await Promise.all([
-      ensureIds(env, IDX_SOURCES, SOURCE_PREFIX),
-      ensureIds(env, IDX_COMBOS, COMBO_PREFIX),
-    ]);
-    await Promise.all([
-      writeIds(env, IDX_SOURCES, [...sources.map((s) => s.id), ...curSrcIds]),
-      writeIds(env, IDX_COMBOS, [...combos.map((c) => c.id), ...curComboIds]),
-    ]);
+  for (const src of sources) {
+    groups.push(buildSourceStatements(db, { ...src, userId }, userId));
   }
+  for (const combo of combos) {
+    groups.push(buildComboStatements(db, { ...combo, userId }, userId));
+  }
+
+  await writeStatementGroups(env, groups, IMPORT_STATEMENT_CHUNK);
 
   return { sourcesCount: sources.length, combosCount: combos.length };
 }
@@ -335,11 +819,40 @@ export async function importBackup(
 /* ----------------------------- 兼容旧版 /sub 链接 ----------------------------- */
 
 export async function getLegacySub(env: Env, id: string): Promise<SubRecord | null> {
-  const raw = await env.SUBS.get(LEGACY_PREFIX + id);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as SubRecord;
-  } catch {
-    return null;
+  const row = await env.SUBS.prepare(
+    "SELECT id, nodes_json, created_at FROM legacy_subs WHERE id = ?"
+  )
+    .bind(id)
+    .first<{ id: string; nodes_json: string; created_at: number }>();
+  if (row) {
+    try {
+      const nodes = JSON.parse(row.nodes_json) as ProxyNode[];
+      if (!Array.isArray(nodes)) return null;
+      return { id: row.id, name: row.id, createdAt: Number(row.created_at) || 0, nodes };
+    } catch {
+      return null;
+    }
   }
+  // 迁移前（尚未执行 /api/migrate-kv）仍可直接读取旧 KV 里的 sub:<id> 数据
+  if (env.LEGACY_KV) {
+    const raw = await env.LEGACY_KV.get("sub:" + id);
+    if (raw) {
+      try {
+        return JSON.parse(raw) as SubRecord;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/* ----------------------------- 过期数据清理 ----------------------------- */
+
+export async function cleanupExpired(env: Env): Promise<void> {
+  const now = Date.now();
+  await env.SUBS.batch([
+    env.SUBS.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
+    env.SUBS.prepare("DELETE FROM rate_limits WHERE reset_at <= ?").bind(now),
+  ]);
 }
