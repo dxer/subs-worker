@@ -6,6 +6,7 @@ export const UI_CLIENT_JS = `(function(){
   var COMBOS = [];
   var SEL = {};
   var RULES = [];
+  var PREFIXES = {};
   var EXPANDED_GROUPS = {};
   var GROUP_LIMITS = {};
   var PICKER_QUERY = '';
@@ -25,6 +26,7 @@ export const UI_CLIENT_JS = `(function(){
   var CONFIRM_RESOLVE = null;
   var ALL_PROTOCOLS = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'tuic', 'anytls', 'trusttunnel', 'snell'];
   var FORMAT_KEY = 'subs_link_format';
+  var OPTS_KEY = 'subs_link_opts';
   var LINK_TYPES = [
     { key: 'base64', label: 'Base64' },
     { key: 'clash', label: 'Clash' },
@@ -33,14 +35,40 @@ export const UI_CLIENT_JS = `(function(){
     { key: 'singboxNoTun', label: 'sing-box (无 TUN)' }
   ];
   var PREF_FORMAT = 'base64';
+  var LINK_OPTS = { rules: 'full', mirror: 'jsdelivr', groups: 'default', adblock: false };
   try {
     var savedFmt = localStorage.getItem(FORMAT_KEY);
     if(savedFmt && LINK_TYPES.some(function(t){ return t.key === savedFmt; })) PREF_FORMAT = savedFmt;
+    var savedOpts = localStorage.getItem(OPTS_KEY);
+    if(savedOpts){
+      var po = JSON.parse(savedOpts);
+      if(po && typeof po === 'object'){
+        if(po.rules === 'lite' || po.rules === 'full') LINK_OPTS.rules = po.rules;
+        if(po.mirror === 'jsdelivr' || po.mirror === 'ghfast' || po.mirror === 'self') LINK_OPTS.mirror = po.mirror;
+        if(po.groups === 'default' || po.groups === 'region') LINK_OPTS.groups = po.groups;
+        LINK_OPTS.adblock = Boolean(po.adblock);
+      }
+    }
   } catch(e) {}
 
   function setPrefFormat(fmt){
     PREF_FORMAT = fmt;
     try { localStorage.setItem(FORMAT_KEY, fmt); } catch(e) {}
+  }
+  function saveLinkOpts(){
+    try { localStorage.setItem(OPTS_KEY, JSON.stringify(LINK_OPTS)); } catch(e) {}
+  }
+  function applyLinkOpts(baseUrl, fmt){
+    if(!baseUrl || fmt === 'base64' || fmt === 'clashProvider') return baseUrl;
+    var params = [];
+    if(LINK_OPTS.rules === 'lite') params.push('rules=lite');
+    if(LINK_OPTS.rules === 'full' && LINK_OPTS.mirror && LINK_OPTS.mirror !== 'jsdelivr'){
+      params.push('mirror=' + LINK_OPTS.mirror);
+    }
+    if(fmt === 'clash' && LINK_OPTS.groups === 'region') params.push('groups=region');
+    if(LINK_OPTS.rules === 'full' && LINK_OPTS.adblock) params.push('adblock=1');
+    if(!params.length) return baseUrl;
+    return baseUrl + (baseUrl.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
   }
 
   function $(id){ return document.getElementById(id); }
@@ -446,7 +474,7 @@ export const UI_CLIENT_JS = `(function(){
     if(d && Array.isArray(d.nodes)){
       SOURCE_NODES[d.id] = d.nodes;
     }
-    var summary = {
+      var summary = {
       id: d.id,
       name: d.name,
       type: d.type,
@@ -455,7 +483,9 @@ export const UI_CLIENT_JS = `(function(){
       createdAt: d.createdAt,
       updatedAt: d.updatedAt,
       lastFetchedAt: d.lastFetchedAt || null,
-      lastError: d.lastError || null
+      lastError: d.lastError || null,
+      autoRefresh: d.autoRefresh !== false,
+      failCount: typeof d.failCount === 'number' ? d.failCount : 0
     };
     var i = -1;
     for(var k = 0; k < SOURCES.length; k++){ if(SOURCES[k].id === d.id){ i = k; break; } }
@@ -548,12 +578,29 @@ export const UI_CLIENT_JS = `(function(){
       head.appendChild(el('strong', null, s.name));
       head.appendChild(el('span', 'badge', s.type === 'online' ? '在线' : '本地'));
       if(s.lastError) head.appendChild(el('span', 'badge err', '刷新异常'));
+      if(s.type === 'online' && s.failCount > 0) head.appendChild(el('span', 'badge warn', '连续失败 ' + s.failCount));
+      if(s.type === 'online' && s.autoRefresh === false) head.appendChild(el('span', 'badge', '已停自动刷新'));
       var meta = s.nodeCount + ' 个节点 · 更新 ' + new Date(s.updatedAt).toLocaleString('zh-CN');
       if(s.type === 'online' && s.lastFetchedAt){
         meta += ' · 拉取 ' + new Date(s.lastFetchedAt).toLocaleString('zh-CN');
       }
       head.appendChild(el('span', 'muted', meta));
       if(s.type === 'online'){
+        var arBtn = el('button', 'sm', s.autoRefresh === false ? '开启自动' : '暂停自动');
+        arBtn.title = '控制定时任务是否自动刷新此在线订阅';
+        arBtn.addEventListener('click', function(){
+          var next = s.autoRefresh === false;
+          arBtn.disabled = true;
+          api('/api/sources/' + s.id + '/auto-refresh', {
+            method: 'POST',
+            body: JSON.stringify({ autoRefresh: next })
+          }).then(function(d){
+            upsertSource(d);
+            showToast(next ? '已开启定时自动刷新' : '已暂停定时自动刷新', 'ok');
+          }).catch(function(e){ showToast(e.message, 'err'); })
+            .finally(function(){ arBtn.disabled = false; });
+        });
+        head.appendChild(arBtn);
         var rb = el('button', 'sm', '刷新');
         rb.addEventListener('click', function(){ refreshSource(s.id, rb); });
         head.appendChild(rb);
@@ -908,6 +955,18 @@ export const UI_CLIENT_JS = `(function(){
       head.appendChild(selCountSpan);
 
       var actions = el('div', 'group-actions');
+      var prefIn = document.createElement('input');
+      prefIn.className = 'input-sm prefix-input';
+      prefIn.placeholder = '节点前缀';
+      prefIn.title = '可选：为此订阅源的节点统一加前缀（如 [主] ）';
+      prefIn.maxLength = 32;
+      prefIn.value = PREFIXES[s.id] || '';
+      prefIn.addEventListener('input', function(){
+        if(prefIn.value) PREFIXES[s.id] = prefIn.value;
+        else delete PREFIXES[s.id];
+        DIRTY_COMBO = true;
+      });
+      actions.appendChild(prefIn);
       var invBtn = el('button', 'sm', '反选');
       invBtn.addEventListener('click', function(){
         var invert = function(list){
@@ -1004,8 +1063,11 @@ export const UI_CLIENT_JS = `(function(){
 
   $('comboName').addEventListener('input', function(){ DIRTY_COMBO = true; });
   $('comboDedupe').addEventListener('change', function(){ DIRTY_COMBO = true; });
+  $('comboSort').addEventListener('change', function(){ DIRTY_COMBO = true; });
+  $('comboExpires').addEventListener('input', function(){ DIRTY_COMBO = true; });
 
   function makeLinkPicker(combo){
+    var outer = el('div');
     var wrap = el('div', 'link-row');
     var sel = document.createElement('select');
     sel.className = 'select-sm';
@@ -1027,21 +1089,74 @@ export const UI_CLIENT_JS = `(function(){
 
     var copyBtn = el('button', 'sm primary', '复制链接');
     copyBtn.addEventListener('click', function(){
-      var link = (combo.links && combo.links[sel.value]) || (combo.links && combo.links.base64) || '';
+      var base = (combo.links && combo.links[sel.value]) || (combo.links && combo.links.base64) || '';
+      var link = applyLinkOpts(base, sel.value);
       if(link) copyText(link, copyBtn);
     });
 
     var qrBtn = el('button', 'sm', '二维码');
     qrBtn.addEventListener('click', function(){
-      var link = (combo.links && combo.links[sel.value]) || (combo.links && combo.links.base64) || '';
+      var base = (combo.links && combo.links[sel.value]) || (combo.links && combo.links.base64) || '';
+      var link = applyLinkOpts(base, sel.value);
       var label = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : '';
       if(link) openQrModal(combo.name + ' · ' + label, link);
+    });
+
+    var optsPanel = el('div', 'link-opts-panel hidden');
+    var rulesSel = document.createElement('select');
+    rulesSel.className = 'select-sm';
+    [['full', '完整规则'], ['lite', '精简内嵌']].forEach(function(pair){
+      var o = document.createElement('option'); o.value = pair[0]; o.textContent = pair[1]; rulesSel.appendChild(o);
+    });
+    rulesSel.value = LINK_OPTS.rules;
+    rulesSel.addEventListener('change', function(){ LINK_OPTS.rules = rulesSel.value; saveLinkOpts(); });
+
+    var mirrorSel = document.createElement('select');
+    mirrorSel.className = 'select-sm';
+    [['jsdelivr', 'jsDelivr镜像'], ['ghfast', 'ghfast镜像'], ['self', '本站缓存']].forEach(function(pair){
+      var o = document.createElement('option'); o.value = pair[0]; o.textContent = pair[1]; mirrorSel.appendChild(o);
+    });
+    mirrorSel.value = LINK_OPTS.mirror;
+    mirrorSel.addEventListener('change', function(){ LINK_OPTS.mirror = mirrorSel.value; saveLinkOpts(); });
+
+    var grpSel = document.createElement('select');
+    grpSel.className = 'select-sm';
+    [['default', '默认组'], ['region', '地区分组']].forEach(function(pair){
+      var o = document.createElement('option'); o.value = pair[0]; o.textContent = pair[1]; grpSel.appendChild(o);
+    });
+    grpSel.value = LINK_OPTS.groups;
+    grpSel.addEventListener('change', function(){ LINK_OPTS.groups = grpSel.value; saveLinkOpts(); });
+
+    var adLabel = el('label', 'check-inline');
+    var adCb = document.createElement('input');
+    adCb.type = 'checkbox';
+    adCb.checked = Boolean(LINK_OPTS.adblock);
+    adCb.addEventListener('change', function(){ LINK_OPTS.adblock = adCb.checked; saveLinkOpts(); });
+    adLabel.appendChild(adCb);
+    adLabel.appendChild(el('span', null, '去广告'));
+
+    optsPanel.appendChild(rulesSel);
+    optsPanel.appendChild(mirrorSel);
+    optsPanel.appendChild(grpSel);
+    optsPanel.appendChild(adLabel);
+
+    var optsBtn = el('button', 'sm', '参数');
+    optsBtn.title = '配置规则模式、镜像、地区分组与去广告参数（全局记忆）';
+    optsBtn.addEventListener('click', function(){
+      rulesSel.value = LINK_OPTS.rules;
+      mirrorSel.value = LINK_OPTS.mirror;
+      grpSel.value = LINK_OPTS.groups;
+      adCb.checked = Boolean(LINK_OPTS.adblock);
+      optsPanel.classList.toggle('hidden');
     });
 
     wrap.appendChild(sel);
     wrap.appendChild(copyBtn);
     wrap.appendChild(qrBtn);
-    return wrap;
+    wrap.appendChild(optsBtn);
+    outer.appendChild(wrap);
+    outer.appendChild(optsPanel);
+    return outer;
   }
 
   $('comboPreviewBtn').addEventListener('click', function(){
@@ -1064,7 +1179,7 @@ export const UI_CLIENT_JS = `(function(){
         var seenUri = {};
         var seenEp = {};
         var missing = 0;
-        var pushNode = function(node){
+        var pushNode = function(node, sid){
           if(seenUri[node.uri]) return;
           if(dedupe){
             var ep = node.type + '|' + (node.server || '').toLowerCase() + '|' + node.port;
@@ -1072,7 +1187,8 @@ export const UI_CLIENT_JS = `(function(){
             seenEp[ep] = true;
           }
           seenUri[node.uri] = true;
-          out.push(node);
+          var pref = PREFIXES[sid] || '';
+          out.push(pref ? Object.assign({}, node, { name: pref + (node.name || node.server) }) : node);
         };
         Object.keys(SEL).forEach(function(sid){
           var nodes = SOURCE_NODES[sid];
@@ -1080,15 +1196,19 @@ export const UI_CLIENT_JS = `(function(){
           if(!nodes){ missing += uris.length; return; }
           var byUri = {};
           nodes.forEach(function(n){ if(!byUri[n.uri]) byUri[n.uri] = n; });
-          uris.forEach(function(u){ if(!byUri[u]) missing++; else pushNode(byUri[u]); });
+          uris.forEach(function(u){ if(!byUri[u]) missing++; else pushNode(byUri[u], sid); });
         });
         RULES.forEach(function(rule){
           var targets = rule.sourceId === '*' ? SOURCES : SOURCES.filter(function(s){ return s.id === rule.sourceId; });
           targets.forEach(function(s){
             var nodes = SOURCE_NODES[s.id] || [];
-            matchRuleNodesLocal(nodes, rule).forEach(pushNode);
+            matchRuleNodesLocal(nodes, rule).forEach(function(n){ pushNode(n, s.id); });
           });
         });
+        var sortMode = $('comboSort').value || 'manual';
+        if(sortMode === 'name'){
+          out.sort(function(a, b){ return (a.name || '').localeCompare(b.name || '', 'zh-CN'); });
+        }
 
         box.innerHTML = '';
         box.classList.remove('hidden');
@@ -1129,6 +1249,10 @@ export const UI_CLIENT_JS = `(function(){
     if(btn.disabled) return;
     var name = $('comboName').value.trim();
     var dedupe = $('comboDedupe').checked;
+    var sortMode = $('comboSort').value || 'manual';
+    var expRaw = $('comboExpires').value;
+    var expiresAt = expRaw ? new Date(expRaw).getTime() : null;
+    if(expiresAt && !isFinite(expiresAt)) expiresAt = null;
     var msg = $('comboMsg');
     var editing = EDITING_ID;
     var path = editing ? ('/api/combos/' + editing) : '/api/combos';
@@ -1137,7 +1261,15 @@ export const UI_CLIENT_JS = `(function(){
     msg.textContent = editing ? '保存中…' : '生成中…'; msg.className = 'msg';
     api(path, {
       method: method,
-      body: JSON.stringify({ name: name, items: items, rules: rules, dedupe: dedupe })
+      body: JSON.stringify({
+        name: name,
+        items: items,
+        rules: rules,
+        dedupe: dedupe,
+        prefixes: PREFIXES,
+        sortMode: sortMode,
+        expiresAt: expiresAt
+      })
     }).then(function(d){
       var box = $('comboNewLinks');
       box.innerHTML = '';
@@ -1155,11 +1287,22 @@ export const UI_CLIENT_JS = `(function(){
   $('comboCreate').addEventListener('click', createCombo);
   $('comboCancel').addEventListener('click', function(){ resetComboEdit(); });
 
+  function toDatetimeLocal(ts){
+    if(!ts) return '';
+    var d = new Date(ts);
+    if(isNaN(d.getTime())) return '';
+    var pad = function(n){ return n < 10 ? ('0' + n) : String(n); };
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
   function startEditCombo(c){
     EDITING_ID = c.id;
     DIRTY_COMBO = false;
     $('comboName').value = c.name || '';
     $('comboDedupe').checked = Boolean(c.dedupe);
+    $('comboSort').value = c.sortMode || 'manual';
+    $('comboExpires').value = toDatetimeLocal(c.expiresAt);
+    PREFIXES = Object.assign({}, c.prefixes || {});
     SEL = {};
     (c.items || []).forEach(function(it){
       if(!it || !it.sourceId || !it.uris || !it.uris.length) return;
@@ -1192,8 +1335,11 @@ export const UI_CLIENT_JS = `(function(){
     DIRTY_COMBO = false;
     SEL = {};
     RULES = [];
+    PREFIXES = {};
     $('comboName').value = '';
     $('comboDedupe').checked = false;
+    $('comboSort').value = 'manual';
+    $('comboExpires').value = '';
     $('comboFormTitle').textContent = '新建组合订阅';
     $('comboCreate').textContent = '生成组合订阅';
     $('comboCancel').classList.add('hidden');
@@ -1234,15 +1380,23 @@ export const UI_CLIENT_JS = `(function(){
       var head = el('div', 'sub-head');
       head.appendChild(el('strong', null, c.name));
       if(c.enabled === false) head.appendChild(el('span', 'badge err', '已暂停'));
+      if(c.expiresAt){
+        var expired = Date.now() > c.expiresAt;
+        head.appendChild(el('span', expired ? 'badge err' : 'badge warn', expired ? '已过期' : ('到期 ' + new Date(c.expiresAt).toLocaleDateString('zh-CN'))));
+      }
       if(c.rules && c.rules.length) head.appendChild(el('span', 'badge', '规则 ×' + c.rules.length));
       if(c.dedupe) head.appendChild(el('span', 'badge', '已去重'));
+      if(c.sortMode === 'region') head.appendChild(el('span', 'badge', '地区排序'));
+      else if(c.sortMode === 'name') head.appendChild(el('span', 'badge', '名称排序'));
       if(c.missingCount > 0){
         var missBtn = el('button', 'badge warn badge-btn', '失效 ' + c.missingCount);
         missBtn.title = '点击编辑并清理失效节点';
         missBtn.addEventListener('click', function(){ startEditCombo(c); });
         head.appendChild(missBtn);
       }
-      head.appendChild(el('span', 'muted', c.nodeCount + ' 个节点 · ' + new Date(c.createdAt).toLocaleString('zh-CN')));
+      var cMeta = c.nodeCount + ' 个节点 · ' + new Date(c.createdAt).toLocaleString('zh-CN');
+      if(c.accessCount > 0) cMeta += ' · 访问 ' + c.accessCount + ' 次';
+      head.appendChild(el('span', 'muted', cMeta));
       card.appendChild(head);
 
       var actRow = el('div', 'sub-actions');

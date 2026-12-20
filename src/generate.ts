@@ -1,5 +1,6 @@
 import type { ProxyNode } from "./types";
 import { b64encode } from "./parse";
+import { detectNodeRegion, REGION_ORDER } from "./store";
 
 /* ----------------------------- 极简 YAML 输出 ----------------------------- */
 
@@ -336,29 +337,71 @@ export function buildClashProvider(nodes: ProxyNode[]): string {
 }
 
 export type RulesMode = "full" | "lite";
-export type RulesMirror = "jsdelivr" | "ghfast";
+export type RulesMirror = "jsdelivr" | "ghfast" | "self";
+export type GroupsMode = "default" | "region";
 
 export interface ClashOptions {
   rules?: RulesMode;
   mirror?: RulesMirror;
+  origin?: string;
+  groups?: GroupsMode;
+  adblock?: boolean;
 }
 
 export interface SingboxOptions {
   tun?: boolean;
   rules?: RulesMode;
   mirror?: RulesMirror;
+  origin?: string;
+  adblock?: boolean;
 }
+
+export const ALLOWED_RULE_FILES = new Set<string>([
+  "geosite/private.mrs",
+  "geoip/private.mrs",
+  "geosite/category-ai-!cn.mrs",
+  "geosite/geolocation-!cn.mrs",
+  "geosite/cn.mrs",
+  "geoip/cn.mrs",
+  "geosite/category-ads-all.mrs",
+  "geosite/private.srs",
+  "geoip/private.srs",
+  "geosite/category-ai-!cn.srs",
+  "geosite/geolocation-!cn.srs",
+  "geosite/cn.srs",
+  "geoip/cn.srs",
+  "geosite/category-ads-all.srs",
+]);
 
 const RULES_MIRROR_DOMAINS = ["testingcf.jsdelivr.net", "ghfast.top"];
 
-function clashRuleUrl(mirror: RulesMirror, relPath: string): string {
+function mirrorDirectDomains(mirror: RulesMirror, origin?: string): string[] {
+  const domains = [...RULES_MIRROR_DOMAINS];
+  if (mirror === "self" && origin) {
+    try {
+      const host = new URL(origin).hostname;
+      if (host && !domains.includes(host)) domains.push(host);
+    } catch {
+      /* ignore invalid origin */
+    }
+  }
+  return domains;
+}
+
+function clashRuleUrl(mirror: RulesMirror, relPath: string, origin?: string): string {
+  if (mirror === "self" && origin) {
+    return `${origin}/rules/meta/${relPath}`;
+  }
   if (mirror === "ghfast") {
     return `https://ghfast.top/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/${relPath}`;
   }
   return `https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/${relPath}`;
 }
 
-function singboxRuleUrl(mirror: RulesMirror, relPath: string): string {
+function singboxRuleUrl(mirror: RulesMirror, relPath: string, origin?: string): string {
+  if (mirror === "self" && origin) {
+    return `${origin}/rules/sing/${relPath}`;
+  }
   if (mirror === "ghfast") {
     return `https://ghfast.top/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/${relPath}`;
   }
@@ -524,13 +567,18 @@ const CLASH_CN_DOMAINS = [
 export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string {
   const { names, proxies } = buildClashProxies(nodes);
   const rulesMode: RulesMode = opts.rules === "lite" ? "lite" : "full";
-  const mirror: RulesMirror = opts.mirror === "ghfast" ? "ghfast" : "jsdelivr";
+  const mirror: RulesMirror =
+    opts.mirror === "ghfast" ? "ghfast" : opts.mirror === "self" && opts.origin ? "self" : "jsdelivr";
+  const adblock = Boolean(opts.adblock);
+  const useRegionGroups = opts.groups === "region";
+  const directRuleDomains = mirrorDirectDomains(mirror, opts.origin);
 
   const rules =
     rulesMode === "full"
       ? [
-          ...RULES_MIRROR_DOMAINS.map((d) => `DOMAIN,${d},🎯 全球直连`),
+          ...directRuleDomains.map((d) => `DOMAIN,${d},🎯 全球直连`),
           "DST-PORT,853,REJECT",
+          ...(adblock ? ["RULE-SET,ads_domain,REJECT"] : []),
           "RULE-SET,private_domain,🎯 全球直连",
           "RULE-SET,private_ip,🎯 全球直连,no-resolve",
           ...CLASH_PRIVATE_RULES,
@@ -562,20 +610,32 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
   };
   if (rulesMode === "full") {
     nameserverPolicy["RULE-SET:private_domain"] = ["system"];
-    nameserverPolicy[RULES_MIRROR_DOMAINS.join(",")] = CLASH_CN_DOH;
+    nameserverPolicy[directRuleDomains.join(",")] = CLASH_CN_DOH;
     nameserverPolicy["RULE-SET:cn_domain"] = CLASH_CN_DOH;
   } else {
     nameserverPolicy[CLASH_CN_DOMAINS.map((d) => `+.${d}`).join(",")] = CLASH_CN_DOH;
   }
 
-  const ruleProviders =
+  const ruleProviders: Record<string, unknown> | undefined =
     rulesMode === "full"
       ? {
+          ...(adblock
+            ? {
+                ads_domain: {
+                  type: "http",
+                  behavior: "domain",
+                  format: "mrs",
+                  url: clashRuleUrl(mirror, "geosite/category-ads-all.mrs", opts.origin),
+                  path: "./ruleset/ads_domain.mrs",
+                  interval: 86400,
+                },
+              }
+            : {}),
           private_domain: {
             type: "http",
             behavior: "domain",
             format: "mrs",
-            url: clashRuleUrl(mirror, "geosite/private.mrs"),
+            url: clashRuleUrl(mirror, "geosite/private.mrs", opts.origin),
             path: "./ruleset/private_domain.mrs",
             interval: 86400,
           },
@@ -583,7 +643,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
             type: "http",
             behavior: "ipcidr",
             format: "mrs",
-            url: clashRuleUrl(mirror, "geoip/private.mrs"),
+            url: clashRuleUrl(mirror, "geoip/private.mrs", opts.origin),
             path: "./ruleset/private_ip.mrs",
             interval: 86400,
           },
@@ -591,7 +651,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
             type: "http",
             behavior: "domain",
             format: "mrs",
-            url: clashRuleUrl(mirror, "geosite/category-ai-!cn.mrs"),
+            url: clashRuleUrl(mirror, "geosite/category-ai-!cn.mrs", opts.origin),
             path: "./ruleset/ai_domain.mrs",
             interval: 86400,
           },
@@ -599,7 +659,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
             type: "http",
             behavior: "domain",
             format: "mrs",
-            url: clashRuleUrl(mirror, "geosite/geolocation-!cn.mrs"),
+            url: clashRuleUrl(mirror, "geosite/geolocation-!cn.mrs", opts.origin),
             path: "./ruleset/geolocation_non_cn.mrs",
             interval: 86400,
           },
@@ -607,7 +667,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
             type: "http",
             behavior: "domain",
             format: "mrs",
-            url: clashRuleUrl(mirror, "geosite/cn.mrs"),
+            url: clashRuleUrl(mirror, "geosite/cn.mrs", opts.origin),
             path: "./ruleset/cn_domain.mrs",
             interval: 86400,
           },
@@ -615,12 +675,46 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
             type: "http",
             behavior: "ipcidr",
             format: "mrs",
-            url: clashRuleUrl(mirror, "geoip/cn.mrs"),
+            url: clashRuleUrl(mirror, "geoip/cn.mrs", opts.origin),
             path: "./ruleset/cn_ip.mrs",
             interval: 86400,
           },
         }
       : undefined;
+
+  const regionGroups: Record<string, unknown>[] = [];
+  const regionNames: string[] = [];
+  const nonHkRegionNames: string[] = [];
+  const nonHkNodeNames: string[] = [];
+  if (useRegionGroups) {
+    const byRegion = new Map<string, string[]>();
+    for (const name of names) {
+      const region = detectNodeRegion(name);
+      const list = byRegion.get(region) ?? [];
+      list.push(name);
+      byRegion.set(region, list);
+      if (region !== "🇭🇰 香港") nonHkNodeNames.push(name);
+    }
+    for (const region of REGION_ORDER) {
+      const list = byRegion.get(region);
+      if (!list || list.length === 0) continue;
+      regionNames.push(region);
+      if (region !== "🇭🇰 香港") nonHkRegionNames.push(region);
+      regionGroups.push({
+        name: region,
+        type: "url-test",
+        url: CLASH_TEST_URL,
+        interval: 300,
+        tolerance: 50,
+        proxies: list,
+      });
+    }
+  }
+
+  const aiProxies =
+    useRegionGroups && nonHkNodeNames.length > 0
+      ? [...nonHkRegionNames, "🚀 节点选择", ...nonHkNodeNames, "DIRECT"]
+      : ["🚀 节点选择", "♻️ 自动选择", ...names, "DIRECT"];
 
   const config: Record<string, unknown> = {
     "mixed-port": 7890,
@@ -671,7 +765,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
       {
         name: "🚀 节点选择",
         type: "select",
-        proxies: ["♻️ 自动选择", "🔯 故障转移", ...names, "DIRECT"],
+        proxies: ["♻️ 自动选择", "🔯 故障转移", ...regionNames, ...names, "DIRECT"],
       },
       {
         name: "♻️ 自动选择",
@@ -691,7 +785,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
       {
         name: "🤖 AI服务",
         type: "select",
-        proxies: ["🚀 节点选择", "♻️ 自动选择", ...names, "DIRECT"],
+        proxies: aiProxies,
       },
       {
         name: "🎯 全球直连",
@@ -703,6 +797,7 @@ export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string 
         type: "select",
         proxies: ["🚀 节点选择", "♻️ 自动选择", "🎯 全球直连"],
       },
+      ...regionGroups,
     ],
     ...(ruleProviders ? { "rule-providers": ruleProviders } : {}),
     rules,
@@ -874,8 +969,11 @@ const SB_TELEGRAM_CIDRS = [
 
 export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): string {
   const rulesMode: RulesMode = opts.rules === "lite" ? "lite" : "full";
-  const mirror: RulesMirror = opts.mirror === "ghfast" ? "ghfast" : "jsdelivr";
+  const mirror: RulesMirror =
+    opts.mirror === "ghfast" ? "ghfast" : opts.mirror === "self" && opts.origin ? "self" : "jsdelivr";
   const useTun = opts.tun !== false;
+  const adblock = Boolean(opts.adblock);
+  const directRuleDomains = mirrorDirectDomains(mirror, opts.origin);
 
   const names = uniqueNames(nodes);
   const outbounds = nodes.map((n, i) => toSingboxOutbound(n, names[i]));
@@ -932,7 +1030,8 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
     { domain_suffix: SB_LOCAL_DOMAINS, server: "dns_local" },
   ];
   if (rulesMode === "full") {
-    dnsRules.push({ domain: RULES_MIRROR_DOMAINS, server: "dns_direct" });
+    dnsRules.push({ domain: directRuleDomains, server: "dns_direct" });
+    if (adblock) dnsRules.push({ rule_set: "geosite-ads", action: "reject" });
     dnsRules.push({ rule_set: "geosite-private", server: "dns_local" });
     dnsRules.push({ rule_set: "geosite-cn", server: "dns_direct" });
   } else {
@@ -949,7 +1048,8 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
     { port: 853, action: "reject" },
   ];
   if (rulesMode === "full") {
-    routeRules.push({ domain: RULES_MIRROR_DOMAINS, outbound: "direct" });
+    routeRules.push({ domain: directRuleDomains, outbound: "direct" });
+    if (adblock) routeRules.push({ rule_set: "geosite-ads", action: "reject" });
   }
   routeRules.push({ ip_is_private: true, outbound: "direct" });
   routeRules.push({ domain_suffix: SB_LOCAL_DOMAINS, outbound: "direct" });
@@ -971,11 +1071,23 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
   const ruleSet =
     rulesMode === "full"
       ? [
+          ...(adblock
+            ? [
+                {
+                  tag: "geosite-ads",
+                  type: "remote",
+                  format: "binary",
+                  url: singboxRuleUrl(mirror, "geosite/category-ads-all.srs", opts.origin),
+                  download_detour: "direct",
+                  update_interval: "1d",
+                },
+              ]
+            : []),
           {
             tag: "geosite-private",
             type: "remote",
             format: "binary",
-            url: singboxRuleUrl(mirror, "geosite/private.srs"),
+            url: singboxRuleUrl(mirror, "geosite/private.srs", opts.origin),
             download_detour: "direct",
             update_interval: "1d",
           },
@@ -983,7 +1095,7 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
             tag: "geoip-private",
             type: "remote",
             format: "binary",
-            url: singboxRuleUrl(mirror, "geoip/private.srs"),
+            url: singboxRuleUrl(mirror, "geoip/private.srs", opts.origin),
             download_detour: "direct",
             update_interval: "1d",
           },
@@ -991,7 +1103,7 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
             tag: "geosite-ai",
             type: "remote",
             format: "binary",
-            url: singboxRuleUrl(mirror, "geosite/category-ai-!cn.srs"),
+            url: singboxRuleUrl(mirror, "geosite/category-ai-!cn.srs", opts.origin),
             download_detour: "direct",
             update_interval: "1d",
           },
@@ -999,7 +1111,7 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
             tag: "geosite-geolocation-!cn",
             type: "remote",
             format: "binary",
-            url: singboxRuleUrl(mirror, "geosite/geolocation-!cn.srs"),
+            url: singboxRuleUrl(mirror, "geosite/geolocation-!cn.srs", opts.origin),
             download_detour: "direct",
             update_interval: "1d",
           },
@@ -1007,7 +1119,7 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
             tag: "geosite-cn",
             type: "remote",
             format: "binary",
-            url: singboxRuleUrl(mirror, "geosite/cn.srs"),
+            url: singboxRuleUrl(mirror, "geosite/cn.srs", opts.origin),
             download_detour: "direct",
             update_interval: "1d",
           },
@@ -1015,7 +1127,7 @@ export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): str
             tag: "geoip-cn",
             type: "remote",
             format: "binary",
-            url: singboxRuleUrl(mirror, "geoip/cn.srs"),
+            url: singboxRuleUrl(mirror, "geoip/cn.srs", opts.origin),
             download_detour: "direct",
             update_interval: "1d",
           },

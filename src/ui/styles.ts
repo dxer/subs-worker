@@ -296,6 +296,19 @@ button:focus-visible,.input:focus-visible,.textarea:focus-visible,.select:focus-
 
 .check-inline{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none;}
 .check-inline input{width:15px;height:15px;accent-color:var(--accent);}
+.combo-opts-row{padding:9px 12px;border:1px solid var(--line);border-radius:var(--radius-ctrl);background:var(--surface);gap:14px;}
+.opt-inline{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);}
+.input-sm{
+  padding:4px 8px;font-size:12px;border:1px solid var(--line-strong);border-radius:var(--radius-sm);
+  background:var(--card);color:var(--text);outline:none;font:inherit;font-size:12px;
+}
+.input-sm:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring);}
+.prefix-input{width:88px;padding:3px 7px;font-size:11.5px;}
+.link-opts-panel{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-sm);
+  background:var(--surface);font-size:12px;margin-top:6px;
+}
 
 /* 订阅 & 组合列表项 */
 .links,.subs{display:flex;flex-direction:column;gap:10px;}

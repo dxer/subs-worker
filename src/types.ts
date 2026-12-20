@@ -115,6 +115,8 @@ export interface SourceRecord {
   updatedAt: number;
   lastFetchedAt?: number;
   lastError?: string;
+  autoRefresh?: boolean;
+  failCount?: number;
 }
 
 /** 订阅源列表摘要（不含节点明细，节点按需拉取）。 */
@@ -128,6 +130,8 @@ export interface SourceSummary {
   updatedAt: number;
   lastFetchedAt?: number;
   lastError?: string;
+  autoRefresh?: boolean;
+  failCount?: number;
 }
 
 /** 组合订阅中的一项：某个订阅源里选中的节点链接。 */
@@ -144,6 +148,8 @@ export interface ComboRule {
   types?: ProxyType[];
 }
 
+export type ComboSortMode = "manual" | "region" | "name";
+
 /** 组合订阅：由多个订阅源的部分节点或动态规则组成，对外提供访问链接。 */
 export interface ComboRecord {
   id: string;
@@ -155,6 +161,11 @@ export interface ComboRecord {
   enabled?: boolean;
   nodeCount?: number;
   missingCount?: number;
+  prefixes?: Record<string, string>;
+  sortMode?: ComboSortMode;
+  accessCount?: number;
+  lastAccessedAt?: number;
+  expiresAt?: number;
   createdAt: number;
   updatedAt: number;
 }

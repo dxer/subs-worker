@@ -1087,3 +1087,160 @@ test("xhttp, Hysteria2 port hopping, WS early data, SS shadow-tls, and TUIC disa
   assert.equal(yamlParsed.nodes[1].hopInterval, "20");
   assert.equal(yamlParsed.nodes[2].plugin, "shadow-tls;host=www.apple.com;password=stpw;version=3");
 });
+
+test("Region groups, adblock, self mirror rules proxy, and allowlist work", async () => {
+  const regionNodes = parseContent([
+    "vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=tls#HK-01",
+    "vless://22222222-2222-2222-2222-222222222222@jp.example.com:443?security=tls#日本-Tokyo",
+    "vless://33333333-3333-3333-3333-333333333333@us.example.com:443?security=tls#US-LA",
+  ].join("\n")).nodes;
+
+  const clash = buildClash(regionNodes, {
+    groups: "region",
+    adblock: true,
+    mirror: "self",
+    origin: "https://sub.mydomain.example",
+  });
+  assert.match(clash, /name: "🇭🇰 香港"/);
+  assert.match(clash, /name: "🇯🇵 日本"/);
+  assert.match(clash, /name: "🇺🇸 美国"/);
+  assert.match(clash, /RULE-SET,ads_domain,REJECT/);
+  assert.match(clash, /https:\/\/sub\.mydomain\.example\/rules\/meta\/geosite\/cn\.mrs/);
+  assert.match(clash, /DOMAIN,sub\.mydomain\.example,🎯 全球直连/);
+  // AI 策略组优先选非香港地区组
+  const aiBlock = clash.slice(clash.indexOf('name: "🤖 AI服务"'), clash.indexOf('name: "🎯 全球直连"'));
+  assert.ok(aiBlock.includes("🇯🇵 日本"));
+  assert.ok(aiBlock.includes("🇺🇸 美国"));
+  assert.ok(!aiBlock.includes("🇭🇰 香港"));
+
+  const sb = JSON.parse(
+    buildSingbox(regionNodes, {
+      adblock: true,
+      mirror: "self",
+      origin: "https://sub.mydomain.example",
+    })
+  );
+  assert.ok(sb.route.rule_set.some((rs: any) => rs.tag === "geosite-ads"));
+  assert.ok(sb.route.rule_set.every((rs: any) => rs.url.startsWith("https://sub.mydomain.example/rules/sing/")));
+  assert.ok(sb.route.rules.some((r: any) => r.rule_set === "geosite-ads" && r.action === "reject"));
+  assert.ok(sb.dns.rules.some((r: any) => r.rule_set === "geosite-ads" && r.action === "reject"));
+
+  // 白名单外规则文件必须返回 404（防开放代理）
+  const env = makeEnv();
+  assert.equal((await req(env, "/rules/meta/geosite/not-allowed.mrs")).status, 404);
+  assert.equal((await req(env, "/rules/other/geosite/cn.mrs")).status, 404);
+});
+
+test("Combo fingerprint fallback, prefixes, sortMode, access stats, expiry, and source autoRefresh", async () => {
+  const env = makeEnv();
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  const token = ((await setupRes.json()) as any).token as string;
+
+  const origUri1 = "vless://aaaa1111-1111-1111-1111-111111111111@us1.example.com:443?security=tls#US-Old";
+  const origUri2 = "vless://bbbb2222-2222-2222-2222-222222222222@hk1.example.com:443?security=tls#HK-Node";
+  const srcRes = await req(env, "/api/sources", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ name: "S1", type: "local", text: `${origUri1}\n${origUri2}` }),
+  });
+  const src = (await srcRes.json()) as any;
+
+  // 创建组合：带前缀 + 地区排序
+  const comboRes = await req(env, "/api/combos", {
+    method: "POST",
+    token,
+    body: JSON.stringify({
+      name: "Combo-Adv",
+      items: [{ sourceId: src.id, uris: [origUri1, origUri2] }],
+      prefixes: { [src.id]: "[主] " },
+      sortMode: "region",
+    }),
+  });
+  assert.equal(comboRes.status, 200);
+  const combo = (await comboRes.json()) as any;
+  assert.equal(combo.nodeCount, 2);
+  assert.equal(combo.sortMode, "region");
+
+  // 订阅源改名（URI 改变但指纹 type|server|port|uuid 不变）-> 指纹回退匹配成功，不失效
+  const renamedUri1 = "vless://aaaa1111-1111-1111-1111-111111111111@us1.example.com:443?security=tls#US-Renamed";
+  const putSrc = await req(env, `/api/sources/${src.id}`, {
+    method: "PUT",
+    token,
+    body: JSON.stringify({ name: "S1", type: "local", text: `${renamedUri1}\n${origUri2}` }),
+  });
+  assert.equal(putSrc.status, 200);
+
+  const subRes = await req(env, `/sub/${combo.id}?target=singbox`);
+  assert.equal(subRes.status, 200);
+  const sb = (await subRes.json()) as any;
+  const proxyTags = sb.outbounds
+    .filter((o: any) => o.type === "vless")
+    .map((o: any) => o.tag);
+  // 地区排序：HK 在 US 之前，且都带 [主] 前缀
+  assert.deepEqual(proxyTags, ["[主] HK-Node", "[主] US-Renamed"]);
+
+  // 访问统计 +1
+  const combosAfter = (await (await req(env, "/api/combos", { token })).json()) as any[];
+  assert.equal(combosAfter[0].accessCount, 1);
+  assert.equal(combosAfter[0].missingCount, 0);
+  assert.ok(combosAfter[0].lastAccessedAt > 0);
+
+  // 设置过期时间在过去 -> 访问返回 404
+  await req(env, `/api/combos/${combo.id}`, {
+    method: "PUT",
+    token,
+    body: JSON.stringify({
+      name: "Combo-Adv",
+      items: [{ sourceId: src.id, uris: [renamedUri1] }],
+      expiresAt: Date.now() - 60_000,
+    }),
+  });
+  assert.equal((await req(env, `/sub/${combo.id}?target=base64`)).status, 404);
+
+  // autoRefresh 开关
+  const arRes = await req(env, `/api/sources/${src.id}/auto-refresh`, {
+    method: "POST",
+    token,
+    body: JSON.stringify({ autoRefresh: false }),
+  });
+  assert.equal(arRes.status, 200);
+  assert.equal(((await arRes.json()) as any).autoRefresh, false);
+});
+
+test("D1 schema upgrades cleanly from v1 to v2 and drops duplicate idx_combo_items_combo", async () => {
+  const { ensureSchema } = await import("../src/db");
+  const env = makeEnv();
+  // 模拟 v1 数据库（缺少 v2 新列且存在重复索引 idx_combo_items_combo）
+  env.rawDb.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, salt TEXT NOT NULL, hash TEXT NOT NULL, iterations INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+    CREATE TABLE sources (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, url TEXT, node_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_fetched_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE nodes (source_id TEXT NOT NULL, uri TEXT NOT NULL, node_id TEXT NOT NULL, position INTEGER NOT NULL, type TEXT NOT NULL, name TEXT NOT NULL, server TEXT NOT NULL, port INTEGER NOT NULL, node_json TEXT NOT NULL, PRIMARY KEY (source_id, uri));
+    CREATE TABLE combos (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, dedupe INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, node_count INTEGER NOT NULL DEFAULT 0, missing_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE combo_items (combo_id TEXT NOT NULL, group_pos INTEGER NOT NULL, source_id TEXT NOT NULL, uri TEXT NOT NULL, uri_pos INTEGER NOT NULL, PRIMARY KEY (combo_id, group_pos, uri_pos));
+    CREATE INDEX idx_combo_items_combo ON combo_items(combo_id, group_pos, uri_pos);
+    CREATE TABLE combo_rules (combo_id TEXT NOT NULL, position INTEGER NOT NULL, source_id TEXT NOT NULL, include TEXT, exclude TEXT, types TEXT, PRIMARY KEY (combo_id, position));
+    CREATE TABLE rate_limits (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL);
+    CREATE TABLE legacy_subs (id TEXT PRIMARY KEY, nodes_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+  `);
+
+  await ensureSchema(env);
+  const ver = await env.SUBS.prepare("SELECT value FROM meta WHERE key = 'schema_version'").first<{ value: string }>();
+  assert.equal(ver?.value, "2");
+  const dupIdx = await env.SUBS.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_combo_items_combo'"
+  ).first<{ name: string }>();
+  assert.equal(dupIdx, null);
+  const srcCols = await env.SUBS.prepare("PRAGMA table_info(sources)").all<{ name: string }>();
+  assert.ok(srcCols.results.some((c) => c.name === "auto_refresh"));
+  assert.ok(srcCols.results.some((c) => c.name === "fail_count"));
+  const comboCols = await env.SUBS.prepare("PRAGMA table_info(combos)").all<{ name: string }>();
+  assert.ok(comboCols.results.some((c) => c.name === "prefixes_json"));
+  assert.ok(comboCols.results.some((c) => c.name === "access_count"));
+  assert.ok(comboCols.results.some((c) => c.name === "expires_at"));
+});

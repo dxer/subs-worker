@@ -3,6 +3,7 @@ import type {
   ComboItem,
   ComboRecord,
   ComboRule,
+  ComboSortMode,
   Env,
   ProxyNode,
   ProxyType,
@@ -106,12 +107,14 @@ interface SourceRow {
   node_count: number;
   last_error: string | null;
   last_fetched_at: number | null;
+  auto_refresh: number;
+  fail_count: number;
   created_at: number;
   updated_at: number;
 }
 
 const SOURCE_COLUMNS =
-  "id, user_id, name, type, url, node_count, last_error, last_fetched_at, created_at, updated_at";
+  "id, user_id, name, type, url, node_count, last_error, last_fetched_at, auto_refresh, fail_count, created_at, updated_at";
 
 function rowToSummary(row: SourceRow): SourceSummary {
   return {
@@ -124,6 +127,8 @@ function rowToSummary(row: SourceRow): SourceSummary {
     updatedAt: Number(row.updated_at) || 0,
     ...(row.last_fetched_at ? { lastFetchedAt: Number(row.last_fetched_at) } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
+    autoRefresh: row.auto_refresh !== 0,
+    failCount: Number(row.fail_count) || 0,
   };
 }
 
@@ -139,6 +144,8 @@ function rowToRecord(row: SourceRow, nodes: ProxyNode[]): SourceRecord {
     updatedAt: Number(row.updated_at) || 0,
     ...(row.last_fetched_at ? { lastFetchedAt: Number(row.last_fetched_at) } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
+    autoRefresh: row.auto_refresh !== 0,
+    failCount: Number(row.fail_count) || 0,
   };
 }
 
@@ -152,8 +159,8 @@ export function buildSourceStatements(
   const stmts: D1PreparedStatement[] = [
     db
       .prepare(
-        `INSERT INTO sources (id, user_id, name, type, url, node_count, last_error, last_fetched_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sources (id, user_id, name, type, url, node_count, last_error, last_fetched_at, auto_refresh, fail_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            type = excluded.type,
@@ -161,6 +168,8 @@ export function buildSourceStatements(
            node_count = excluded.node_count,
            last_error = excluded.last_error,
            last_fetched_at = COALESCE(excluded.last_fetched_at, sources.last_fetched_at),
+           auto_refresh = excluded.auto_refresh,
+           fail_count = excluded.fail_count,
            updated_at = excluded.updated_at`
       )
       .bind(
@@ -172,6 +181,8 @@ export function buildSourceStatements(
         nodes.length,
         rec.lastError ?? null,
         rec.lastFetchedAt ?? null,
+        rec.autoRefresh === false ? 0 : 1,
+        rec.failCount ?? 0,
         rec.createdAt || now,
         now
       ),
@@ -212,7 +223,8 @@ export async function updateSourceMeta(env: Env, rec: SourceRecord): Promise<voi
   const now = rec.updatedAt || Date.now();
   await env.SUBS.prepare(
     `UPDATE sources SET name = ?, type = ?, url = ?, last_error = ?,
-       last_fetched_at = COALESCE(?, last_fetched_at), updated_at = ?
+       last_fetched_at = COALESCE(?, last_fetched_at),
+       auto_refresh = ?, fail_count = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -221,10 +233,26 @@ export async function updateSourceMeta(env: Env, rec: SourceRecord): Promise<voi
       rec.url ?? null,
       rec.lastError ?? null,
       rec.lastFetchedAt ?? null,
+      rec.autoRefresh === false ? 0 : 1,
+      rec.failCount ?? 0,
       now,
       rec.id
     )
     .run();
+}
+
+export async function setSourceAutoRefresh(
+  env: Env,
+  id: string,
+  autoRefresh: boolean,
+  userId?: number
+): Promise<SourceRecord | null> {
+  const existing = await getSource(env, id);
+  if (!existing || (userId !== undefined && existing.userId !== userId)) return null;
+  await env.SUBS.prepare("UPDATE sources SET auto_refresh = ? WHERE id = ?")
+    .bind(autoRefresh ? 1 : 0, id)
+    .run();
+  return { ...existing, autoRefresh };
 }
 
 export async function getSource(env: Env, id: string): Promise<SourceRecord | null> {
@@ -327,8 +355,17 @@ export async function getSourcesByIds(
 export async function updateSourceError(
   env: Env,
   id: string,
-  message?: string
+  message?: string,
+  incrementFail = true
 ): Promise<void> {
+  if (message && incrementFail) {
+    await env.SUBS.prepare(
+      "UPDATE sources SET last_error = ?, fail_count = fail_count + 1 WHERE id = ?"
+    )
+      .bind(message, id)
+      .run();
+    return;
+  }
   await env.SUBS.prepare("UPDATE sources SET last_error = ? WHERE id = ?")
     .bind(message ?? null, id)
     .run();
@@ -355,6 +392,11 @@ interface ComboRow {
   enabled: number;
   node_count: number;
   missing_count: number;
+  prefixes_json: string | null;
+  sort_mode: string | null;
+  access_count: number;
+  last_accessed_at: number | null;
+  expires_at: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -375,7 +417,27 @@ interface ComboRuleRow {
 }
 
 const COMBO_COLUMNS =
-  "id, user_id, name, dedupe, enabled, node_count, missing_count, created_at, updated_at";
+  "id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at";
+
+function parsePrefixesJson(raw: string | null): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  try {
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) out[k] = v.slice(0, 32);
+    }
+    return Object.keys(out).length ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeSortMode(v: string | null | undefined): ComboSortMode {
+  if (v === "region" || v === "name") return v;
+  return "manual";
+}
 
 function parseRuleRow(row: ComboRuleRow): ComboRule {
   const rule: ComboRule = { sourceId: row.source_id };
@@ -417,6 +479,8 @@ function buildCombo(
   }
   const rules = ruleRows.filter((r) => r.combo_id === row.id).map(parseRuleRow);
   const dedupe = Boolean(row.dedupe);
+  const prefixes = parsePrefixesJson(row.prefixes_json);
+  const sortMode = normalizeSortMode(row.sort_mode);
   return {
     id: row.id,
     userId: Number(row.user_id),
@@ -427,6 +491,11 @@ function buildCombo(
     enabled: Boolean(row.enabled),
     nodeCount: Number(row.node_count) || 0,
     missingCount: Number(row.missing_count) || 0,
+    ...(prefixes ? { prefixes } : {}),
+    sortMode,
+    accessCount: Number(row.access_count) || 0,
+    ...(row.last_accessed_at ? { lastAccessedAt: Number(row.last_accessed_at) } : {}),
+    ...(row.expires_at ? { expiresAt: Number(row.expires_at) } : {}),
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
   };
@@ -439,17 +508,22 @@ export function buildComboStatements(
 ): D1PreparedStatement[] {
   const stmts: D1PreparedStatement[] = [];
   const now = rec.updatedAt || Date.now();
+  const prefixesJson =
+    rec.prefixes && Object.keys(rec.prefixes).length > 0 ? JSON.stringify(rec.prefixes) : null;
   stmts.push(
     db
       .prepare(
-        `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            dedupe = excluded.dedupe,
            enabled = excluded.enabled,
            node_count = excluded.node_count,
            missing_count = excluded.missing_count,
+           prefixes_json = excluded.prefixes_json,
+           sort_mode = excluded.sort_mode,
+           expires_at = excluded.expires_at,
            updated_at = excluded.updated_at`
       )
       .bind(
@@ -460,6 +534,11 @@ export function buildComboStatements(
         rec.enabled === false ? 0 : 1,
         rec.nodeCount ?? 0,
         rec.missingCount ?? 0,
+        prefixesJson,
+        normalizeSortMode(rec.sortMode),
+        rec.accessCount ?? 0,
+        rec.lastAccessedAt ?? null,
+        rec.expiresAt ?? null,
         rec.createdAt || now,
         now
       )
@@ -575,6 +654,14 @@ export async function deleteCombo(env: Env, id: string, userId?: number): Promis
   ]);
 }
 
+export async function recordComboAccess(env: Env, id: string): Promise<void> {
+  await env.SUBS.prepare(
+    "UPDATE combos SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?"
+  )
+    .bind(Date.now(), id)
+    .run();
+}
+
 export async function rotateComboId(
   env: Env,
   oldId: string,
@@ -586,8 +673,8 @@ export async function rotateComboId(
   const now = Date.now();
   await env.SUBS.batch([
     env.SUBS.prepare(
-      `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, created_at, updated_at)
-       SELECT ?, user_id, name, dedupe, enabled, node_count, missing_count, created_at, ?
+      `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at)
+       SELECT ?, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, 0, NULL, expires_at, created_at, ?
        FROM combos WHERE id = ?`
     ).bind(newId, now, oldId),
     env.SUBS.prepare(
@@ -603,6 +690,59 @@ export async function rotateComboId(
     env.SUBS.prepare("DELETE FROM combos WHERE id = ?").bind(oldId),
   ]);
   return getCombo(env, newId);
+}
+
+/* ----------------------------- 地区识别与节点指纹 ----------------------------- */
+
+export const REGION_ORDER = ["🇭🇰 香港", "🇹🇼 台湾", "🇯🇵 日本", "🇸🇬 新加坡", "🇺🇸 美国", "🇰🇷 韩国", "🇬🇧 英国", "🇩🇪 德国", "🌍 其他"];
+
+const REGION_MATCHERS: [string, RegExp][] = [
+  ["🇭🇰 香港", /(?:香港|hong\s*kong|\bhk\b|\bhkg\b|🇭🇰)/i],
+  ["🇹🇼 台湾", /(?:台湾|台灣|taiwan|\btw\b|\btpe\b|🇹🇼)/i],
+  ["🇯🇵 日本", /(?:日本|japan|\bjp\b|\btokyo\b|\bosaka\b|\bnrt\b|\bhnd\b|\bkix\b|🇯🇵)/i],
+  ["🇸🇬 新加坡", /(?:新加坡|狮城|singapore|\bsg\b|\bsin\b|🇸🇬)/i],
+  ["🇺🇸 美国", /(?:美国|united\s*states|\busa?\b|\blax\b|\bsfo\b|\bsjc\b|\bsea\b|\bnyc\b|\bord\b|🇺🇸)/i],
+  ["🇰🇷 韩国", /(?:韩国|韓國|korea|\bkr\b|\bseoul\b|\bicn\b|🇰🇷)/i],
+  ["🇬🇧 英国", /(?:英国|united\s*kingdom|\buk\b|\bgb\b|\blondon\b|\blhr\b|🇬🇧)/i],
+  ["🇩🇪 德国", /(?:德国|germany|\bde\b|\bfrankfurt\b|\bfra\b|🇩🇪)/i],
+];
+
+export function detectNodeRegion(name: string): string {
+  const s = name || "";
+  for (const [label, re] of REGION_MATCHERS) {
+    if (re.test(s)) return label;
+  }
+  return "🌍 其他";
+}
+
+function nodeFingerprint(n: ProxyNode): string {
+  const cred = n.uuid || n.password || n.psk || "";
+  return `${n.type}|${(n.server || "").toLowerCase()}|${n.port}|${cred}`;
+}
+
+/** 从历史 uri 尝试抽取轻量指纹（用于在线源微调名称/非关键参数后的回退匹配）。 */
+function uriFingerprint(uri: string): string | null {
+  try {
+    if (/^vmess:\/\//i.test(uri)) {
+      const raw = uri.slice("vmess://".length).split("#")[0];
+      let s = raw.trim().replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+      while (s.length % 4) s += "=";
+      const j = JSON.parse(atob(s)) as Record<string, unknown>;
+      return `vmess|${String(j.add || "").toLowerCase()}|${Number(j.port) || 0}|${String(j.id || "")}`;
+    }
+    const m = /^(vless|trojan|hysteria2|hy2|tuic|anytls|trusttunnel|tt|snell):\/\//i.exec(uri);
+    if (!m) return null;
+    let type = m[1].toLowerCase();
+    if (type === "hy2") type = "hysteria2";
+    if (type === "tt") type = "trusttunnel";
+    const u = new URL(uri.replace(/^[A-Za-z0-9]+:\/\//, "http://"));
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const port = Number(u.port) || 443;
+    const cred = decodeURIComponent(u.username || "") || decodeURIComponent(u.password || "");
+    return `${type}|${host}|${port}|${cred}`;
+  } catch {
+    return null;
+  }
 }
 
 /* ----------------------------- 组合解析 ----------------------------- */
@@ -634,7 +774,12 @@ export function matchRuleNodes(nodes: ProxyNode[], rule: ComboRule): ProxyNode[]
   });
 }
 
-/** 纯内存解析：给定已加载的订阅源集合，算出手动选择 + 动态规则 + 可选去重后的节点。 */
+function withPrefix(node: ProxyNode, prefix?: string): ProxyNode {
+  if (!prefix) return node;
+  return { ...node, name: `${prefix}${node.name || node.server}` };
+}
+
+/** 纯内存解析：给定已加载的订阅源集合，算出手动选择（含指纹回退） + 动态规则 + 前缀 + 去重 + 排序后的节点。 */
 export function resolveComboWithSources(
   combo: ComboRecord,
   sourceMap: Map<string, SourceRecord>,
@@ -645,9 +790,30 @@ export function resolveComboWithSources(
   const seenUri = new Set<string>();
   const seenEndpoint = new Set<string>();
   const dedupeEndpoint = Boolean(combo.dedupe);
+  const prefixes = combo.prefixes || {};
   let missingCount = 0;
 
-  const pushNode = (node: ProxyNode) => {
+  // 按 sourceId 缓存 uri 与指纹索引，避免同一订阅源多个 item 重复构建 Map
+  const uriIndexCache = new Map<string, Map<string, ProxyNode>>();
+  const fpIndexCache = new Map<string, Map<string, ProxyNode>>();
+  const getIndexes = (source: SourceRecord) => {
+    let byUri = uriIndexCache.get(source.id);
+    let byFp = fpIndexCache.get(source.id);
+    if (!byUri || !byFp) {
+      byUri = new Map();
+      byFp = new Map();
+      for (const node of source.nodes) {
+        if (!byUri.has(node.uri)) byUri.set(node.uri, node);
+        const fp = nodeFingerprint(node);
+        if (!byFp.has(fp)) byFp.set(fp, node);
+      }
+      uriIndexCache.set(source.id, byUri);
+      fpIndexCache.set(source.id, byFp);
+    }
+    return { byUri, byFp };
+  };
+
+  const pushNode = (node: ProxyNode, sourceId: string) => {
     if (seenUri.has(node.uri)) return;
     if (dedupeEndpoint) {
       const ep = `${node.type}|${node.server.toLowerCase()}|${node.port}`;
@@ -655,7 +821,7 @@ export function resolveComboWithSources(
       seenEndpoint.add(ep);
     }
     seenUri.add(node.uri);
-    out.push(node);
+    out.push(withPrefix(node, prefixes[sourceId]));
   };
 
   for (const item of combo.items) {
@@ -664,22 +830,41 @@ export function resolveComboWithSources(
       missingCount += item.uris.length;
       continue;
     }
-    const byUri = new Map<string, ProxyNode>();
-    for (const node of source.nodes) {
-      if (!byUri.has(node.uri)) byUri.set(node.uri, node);
-    }
+    const { byUri, byFp } = getIndexes(source);
     for (const uri of item.uris) {
-      const node = byUri.get(uri);
+      let node = byUri.get(uri);
+      if (!node) {
+        const fp = uriFingerprint(uri);
+        if (fp) node = byFp.get(fp);
+      }
       if (!node) missingCount++;
-      else pushNode(node);
+      else pushNode(node, source.id);
     }
   }
 
   for (const rule of rules) {
-    const targets = rule.sourceId === "*" ? allSources : sourceMap.has(rule.sourceId) ? [sourceMap.get(rule.sourceId)!] : [];
+    const targets =
+      rule.sourceId === "*"
+        ? allSources
+        : sourceMap.has(rule.sourceId)
+        ? [sourceMap.get(rule.sourceId)!]
+        : [];
     for (const src of targets) {
-      for (const node of matchRuleNodes(src.nodes, rule)) pushNode(node);
+      for (const node of matchRuleNodes(src.nodes, rule)) pushNode(node, src.id);
     }
+  }
+
+  const sortMode = normalizeSortMode(combo.sortMode);
+  if (sortMode === "region") {
+    const orderMap = new Map(REGION_ORDER.map((r, i) => [r, i]));
+    out.sort((a, b) => {
+      const ra = orderMap.get(detectNodeRegion(a.name)) ?? REGION_ORDER.length;
+      const rb = orderMap.get(detectNodeRegion(b.name)) ?? REGION_ORDER.length;
+      if (ra !== rb) return ra - rb;
+      return (a.name || "").localeCompare(b.name || "", "zh-CN");
+    });
+  } else if (sortMode === "name") {
+    out.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN"));
   }
 
   return { nodes: out, missingCount };

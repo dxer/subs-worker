@@ -2,6 +2,7 @@ import type {
   ComboItem,
   ComboRecord,
   ComboRule,
+  ComboSortMode,
   Env,
   ProxyNode,
   ProxyType,
@@ -9,7 +10,14 @@ import type {
   SourceSummary,
 } from "./types";
 import { parseContent, parseUri } from "./parse";
-import { buildBase64, buildClash, buildClashProvider, buildSingbox } from "./generate";
+import {
+  ALLOWED_RULE_FILES,
+  buildBase64,
+  buildClash,
+  buildClashProvider,
+  buildSingbox,
+  type RulesMirror,
+} from "./generate";
 import { ensureSchema } from "./db";
 import {
   buildSourceStatements,
@@ -26,14 +34,17 @@ import {
   listSources,
   listSourcesFull,
   randomId,
+  recordComboAccess,
   refreshAffectedComboCounts,
   resolveComboDetails,
   resolveComboNodes,
+  resolveComboWithSources,
   rotateComboId,
   sameNodeUris,
   saveCombo,
   saveSource,
   setComboEnabled,
+  setSourceAutoRefresh,
   updateSourceError,
   updateSourceMeta,
   writeStatementGroups,
@@ -127,14 +138,16 @@ function detectTarget(ua: string): "clash" | "singbox" | "base64" {
   return "base64";
 }
 
-async function resolveSubNodes(env: Env, id: string): Promise<ProxyNode[] | null> {
+async function resolveSubNodes(env: Env, id: string): Promise<{ nodes: ProxyNode[]; isCombo: boolean } | null> {
   const combo = await getCombo(env, id);
   if (combo) {
     if (combo.enabled === false) return null;
-    return resolveComboNodes(env, combo);
+    if (combo.expiresAt && Date.now() > combo.expiresAt) return null;
+    const nodes = await resolveComboNodes(env, combo);
+    return { nodes, isCombo: true };
   }
   const legacy = await getLegacySub(env, id);
-  return legacy ? legacy.nodes : null;
+  return legacy ? { nodes: legacy.nodes, isCombo: false } : null;
 }
 
 async function computeEtag(content: string): Promise<string> {
@@ -145,14 +158,71 @@ async function computeEtag(content: string): Promise<string> {
   return `"${hex}"`;
 }
 
+function parseMirrorParam(raw: string | null): RulesMirror {
+  if (raw === "ghfast") return "ghfast";
+  if (raw === "self") return "self";
+  return "jsdelivr";
+}
+
+/** 代理并缓存白名单规则集文件（/rules/:branch/:kind/:file），保障国内域名直达可用。 */
+async function serveRuleProxy(
+  request: Request,
+  branch: string,
+  relPath: string,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  if ((branch !== "meta" && branch !== "sing") || !ALLOWED_RULE_FILES.has(relPath)) {
+    return new Response("rule not found", { status: 404 });
+  }
+  const cache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
+  const cacheKey = new Request(request.url, { method: "GET" });
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached;
+  }
+
+  const upstreams = [
+    `https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@${branch}/geo/${relPath}`,
+    `https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/${branch}/geo/${relPath}`,
+    `https://ghfast.top/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/${branch}/geo/${relPath}`,
+  ];
+  for (const upstream of upstreams) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      const res = await fetch(upstream, { signal: controller.signal }).finally(() => clearTimeout(timer));
+      if (!res.ok) continue;
+      const body = await res.arrayBuffer();
+      const resp = new Response(body, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "cache-control": "public, max-age=86400",
+        },
+      });
+      if (cache) {
+        const putTask = cache.put(cacheKey, resp.clone()).catch(() => {});
+        if (ctx) ctx.waitUntil(putTask);
+        else await putTask;
+      }
+      return resp;
+    } catch {
+      /* try next upstream */
+    }
+  }
+  return new Response("failed to fetch rule set", { status: 502 });
+}
+
 async function serveSubscription(
   request: Request,
   env: Env,
   id: string,
-  suffix?: string
+  suffix?: string,
+  ctx?: ExecutionContext
 ): Promise<Response> {
-  const nodes = await resolveSubNodes(env, id);
-  if (!nodes || nodes.length === 0) return new Response("subscription not found", { status: 404 });
+  const resolved = await resolveSubNodes(env, id);
+  if (!resolved || resolved.nodes.length === 0) return new Response("subscription not found", { status: 404 });
+  const { nodes, isCombo } = resolved;
 
   const url = new URL(request.url);
   let target = (suffix || url.searchParams.get("target") || "").toLowerCase();
@@ -170,19 +240,28 @@ async function serveSubscription(
     headers["profile-web-page-url"] = url.origin + "/";
   } else if (target === "clash" || target === "clashmeta" || target === "meta") {
     const rules = url.searchParams.get("rules") === "lite" ? "lite" : "full";
-    const mirror = url.searchParams.get("mirror") === "ghfast" ? "ghfast" : "jsdelivr";
-    body = buildClash(nodes, { rules, mirror });
+    const mirror = parseMirrorParam(url.searchParams.get("mirror"));
+    const groups = url.searchParams.get("groups") === "region" ? "region" : "default";
+    const adblock = url.searchParams.get("adblock") === "1";
+    body = buildClash(nodes, { rules, mirror, origin: url.origin, groups, adblock });
     headers["content-type"] = "text/yaml; charset=utf-8";
     headers["profile-web-page-url"] = url.origin + "/";
   } else if (target === "singbox" || target === "sing-box" || target === "sb") {
     const tun = url.searchParams.get("tun") !== "0";
     const rules = url.searchParams.get("rules") === "lite" ? "lite" : "full";
-    const mirror = url.searchParams.get("mirror") === "ghfast" ? "ghfast" : "jsdelivr";
-    body = buildSingbox(nodes, { tun, rules, mirror });
+    const mirror = parseMirrorParam(url.searchParams.get("mirror"));
+    const adblock = url.searchParams.get("adblock") === "1";
+    body = buildSingbox(nodes, { tun, rules, mirror, origin: url.origin, adblock });
     headers["content-type"] = "application/json; charset=utf-8";
   } else {
     body = buildBase64(nodes);
     headers["content-type"] = "text/plain; charset=utf-8";
+  }
+
+  if (isCombo) {
+    const trackTask = recordComboAccess(env, id).catch(() => {});
+    if (ctx) ctx.waitUntil(trackTask);
+    else await trackTask;
   }
 
   const etag = await computeEtag(body);
@@ -214,6 +293,8 @@ function sourceSummary(s: SourceSummary | SourceRecord) {
     updatedAt: s.updatedAt,
     lastFetchedAt: s.lastFetchedAt ?? null,
     lastError: s.lastError ?? null,
+    autoRefresh: s.autoRefresh !== false,
+    failCount: s.failCount ?? 0,
   };
 }
 
@@ -231,6 +312,11 @@ function comboSummary(combo: ComboRecord, origin: string) {
     enabled: combo.enabled !== false,
     dedupe: Boolean(combo.dedupe),
     rules: combo.rules || [],
+    prefixes: combo.prefixes || {},
+    sortMode: combo.sortMode || "manual",
+    accessCount: combo.accessCount ?? 0,
+    lastAccessedAt: combo.lastAccessedAt ?? null,
+    expiresAt: combo.expiresAt ?? null,
     createdAt: combo.createdAt,
     updatedAt: combo.updatedAt,
     nodeCount: combo.nodeCount ?? 0,
@@ -238,6 +324,29 @@ function comboSummary(combo: ComboRecord, origin: string) {
     items: combo.items,
     links: buildLinks(origin, combo.id),
   };
+}
+
+function sanitizePrefixes(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || typeof v !== "string") continue;
+    const trimmed = v.slice(0, 32);
+    if (trimmed.trim()) out[k] = trimmed;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function sanitizeSortMode(raw: unknown): ComboSortMode {
+  if (raw === "region" || raw === "name") return raw;
+  return "manual";
+}
+
+function sanitizeExpiresAt(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.round(n);
 }
 
 const VALID_PROXY_TYPES = new Set<ProxyType>([
@@ -277,14 +386,15 @@ function buildComboRules(rawRules: unknown): ComboRule[] {
   return rules;
 }
 
-/** 校验并规范化组合选择项：只保留订阅源里真实存在的节点 uri，并跨项去重计数。 */
+/** 校验并规范化组合选择项：只保留订阅源里真实存在的节点 uri，同时返回 sourceMap 避免后续二次查库。 */
 async function buildComboItems(
   env: Env,
   rawItems: unknown[],
-  userId: number
-): Promise<{ items: ComboItem[]; total: number }> {
+  userId: number,
+  extraSourceIds: string[] = []
+): Promise<{ items: ComboItem[]; total: number; sourceMap: Map<string, SourceRecord> }> {
   const parsed: { sourceId: string; uris: string[] }[] = [];
-  const sourceIds = new Set<string>();
+  const sourceIds = new Set<string>(extraSourceIds.filter((id) => id && id !== "*"));
   for (const raw of rawItems) {
     const it = raw as { sourceId?: unknown; uris?: unknown };
     const sourceId = String(it.sourceId || "");
@@ -318,7 +428,7 @@ async function buildComboItems(
     }
     if (selected.length > 0) items.push({ sourceId: p.sourceId, uris: selected });
   }
-  return { items, total: globalSeen.size };
+  return { items, total: globalSeen.size, sourceMap };
 }
 
 /** 刷新单个在线订阅源：失败时记录 lastError 并保留旧节点。 */
@@ -336,7 +446,8 @@ async function refreshOneOnlineSource(
     if (nodes.length === 0) {
       const msg = "刷新后未解析到节点，已保留原节点";
       src.lastError = msg;
-      await updateSourceError(env, src.id, msg);
+      src.failCount = (src.failCount ?? 0) + 1;
+      await updateSourceError(env, src.id, msg, true);
       return { ok: false, error: msg, source: src };
     }
     const changed = !sameNodeUris(src.nodes, nodes);
@@ -345,6 +456,7 @@ async function refreshOneOnlineSource(
     src.updatedAt = now;
     src.lastFetchedAt = now;
     src.lastError = undefined;
+    src.failCount = 0;
     if (changed) {
       await saveSource(env, src);
       if (syncCombos) await refreshAffectedComboCounts(env, src.id);
@@ -355,23 +467,31 @@ async function refreshOneOnlineSource(
   } catch (e) {
     const msg = e instanceof HttpError ? e.message : "刷新失败";
     src.lastError = msg;
-    await updateSourceError(env, src.id, msg);
+    src.failCount = (src.failCount ?? 0) + 1;
+    await updateSourceError(env, src.id, msg, true);
     return { ok: false, error: msg, source: src };
   }
 }
 
 /**
  * 批量刷新在线订阅：并发拉取，所有写库语句合并成少量 batch 执行，
- * 避免订阅源较多时触发免费档单次调用 50 条查询上限。
+ * 仅在节点实际变化时刷新组合计数；Cron 可开启 respectAutoRefresh 跳过已关闭自动刷新的源。
  */
 export async function refreshAllOnlineSources(
   env: Env,
-  userId?: number
+  userId?: number,
+  opts: { respectAutoRefresh?: boolean } = {}
 ): Promise<{ refreshed: number; failed: number; sources: SourceRecord[] }> {
   const all = await listSourcesFull(env, userId);
-  const online = all.filter((s) => s.type === "online" && Boolean(s.url));
+  const online = all.filter(
+    (s) =>
+      s.type === "online" &&
+      Boolean(s.url) &&
+      (!opts.respectAutoRefresh || s.autoRefresh !== false)
+  );
   let refreshed = 0;
   let failed = 0;
+  let anyChanged = false;
   const updated: SourceRecord[] = [];
   const groups: D1PreparedStatement[][] = [];
   const batchSize = 5;
@@ -386,6 +506,7 @@ export async function refreshAllOnlineSources(
           if (nodes.length === 0) {
             const msg = "刷新后未解析到节点，已保留原节点";
             src.lastError = msg;
+            src.failCount = (src.failCount ?? 0) + 1;
             return { ok: false, error: msg, source: src, changed: false };
           }
           const changed = !sameNodeUris(src.nodes, nodes);
@@ -394,18 +515,24 @@ export async function refreshAllOnlineSources(
           src.updatedAt = now;
           src.lastFetchedAt = now;
           src.lastError = undefined;
+          src.failCount = 0;
           return { ok: true, source: src, changed };
         } catch (e) {
           const msg = e instanceof HttpError ? e.message : "刷新失败";
           src.lastError = msg;
+          src.failCount = (src.failCount ?? 0) + 1;
           return { ok: false, error: msg, source: src, changed: false };
         }
       })
     );
 
     for (const res of results) {
-      if (res.ok) refreshed++;
-      else failed++;
+      if (res.ok) {
+        refreshed++;
+        if (res.changed) anyChanged = true;
+      } else {
+        failed++;
+      }
       updated.push(res.source);
       const ownerId = res.source.userId ?? 1;
       if (res.ok) {
@@ -414,7 +541,7 @@ export async function refreshAllOnlineSources(
         } else {
           groups.push([
             env.SUBS.prepare(
-              "UPDATE sources SET last_error = NULL, last_fetched_at = ?, updated_at = ? WHERE id = ?"
+              "UPDATE sources SET last_error = NULL, fail_count = 0, last_fetched_at = ?, updated_at = ? WHERE id = ?"
             ).bind(
               res.source.lastFetchedAt ?? Date.now(),
               res.source.updatedAt ?? Date.now(),
@@ -424,17 +551,16 @@ export async function refreshAllOnlineSources(
         }
       } else {
         groups.push([
-          env.SUBS.prepare("UPDATE sources SET last_error = ? WHERE id = ?").bind(
-            res.source.lastError ?? null,
-            res.source.id
-          ),
+          env.SUBS.prepare(
+            "UPDATE sources SET last_error = ?, fail_count = fail_count + 1 WHERE id = ?"
+          ).bind(res.source.lastError ?? null, res.source.id),
         ]);
       }
     }
   }
 
   if (groups.length > 0) await writeStatementGroups(env, groups, 500);
-  if (refreshed > 0) await refreshAffectedComboCounts(env);
+  if (anyChanged) await refreshAffectedComboCounts(env);
   return { refreshed, failed, sources: updated };
 }
 
@@ -442,7 +568,11 @@ const USERNAME_MAX = 64;
 const PASSWORD_MIN = 8;
 const PASSWORD_MAX = 200;
 
-async function handleRequest(request: Request, env: Env): Promise<Response> {
+async function handleRequest(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
   const url = new URL(request.url);
   const { pathname, origin } = url;
   const method = request.method.toUpperCase();
@@ -466,12 +596,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         },
       });
     }
+    const ruleMatch = /^\/rules\/(meta|sing)\/((?:geosite|geoip)\/[A-Za-z0-9_!-]+\.(?:mrs|srs))$/.exec(pathname);
+    if (ruleMatch) {
+      return serveRuleProxy(request, ruleMatch[1], ruleMatch[2], ctx);
+    }
   }
 
   const subMatch = /^\/sub\/([A-Za-z0-9]+)(?:\/([A-Za-z0-9-]+))?$/.exec(pathname);
   if (subMatch && method === "GET") {
     await ensureSchema(env);
-    return serveSubscription(request, env, subMatch[1], subMatch[2]);
+    return serveSubscription(request, env, subMatch[1], subMatch[2], ctx);
   }
 
   if (pathname.startsWith("/api/")) {
@@ -678,6 +812,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       });
     }
 
+    const autoRefreshMatch = /^\/api\/sources\/([A-Za-z0-9]+)\/auto-refresh$/.exec(pathname);
+    if (autoRefreshMatch) {
+      if (method !== "POST") return json({ error: "方法不允许" }, 405);
+      const body = await readJsonBody(request);
+      const enabled = body.autoRefresh !== false;
+      const updated = await setSourceAutoRefresh(env, autoRefreshMatch[1], enabled, user.id);
+      if (!updated) return json({ error: "订阅不存在" }, 404);
+      return json(sourceSummary(updated));
+    }
+
     const refreshMatch = /^\/api\/sources\/([A-Za-z0-9]+)\/refresh$/.exec(pathname);
     if (refreshMatch) {
       if (method !== "POST") return json({ error: "方法不允许" }, 405);
@@ -760,8 +904,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (method === "POST") {
         const body = await readJsonBody(request);
         const rawItems = Array.isArray(body.items) ? body.items : [];
-        const { items } = await buildComboItems(env, rawItems, user.id);
         const rules = buildComboRules(body.rules);
+        const { items, sourceMap } = await buildComboItems(
+          env,
+          rawItems,
+          user.id,
+          rules.map((r) => r.sourceId)
+        );
         if (items.length === 0 && rules.length === 0) {
           return json({ error: "请至少选择一个节点或添加一条筛选规则" }, 400);
         }
@@ -777,10 +926,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           rules: rules.length ? rules : undefined,
           dedupe: Boolean(body.dedupe),
           enabled: body.enabled !== false,
+          prefixes: sanitizePrefixes(body.prefixes),
+          sortMode: sanitizeSortMode(body.sortMode),
+          expiresAt: sanitizeExpiresAt(body.expiresAt),
+          accessCount: 0,
           createdAt: now,
           updatedAt: now,
         };
-        const resolved = await resolveComboDetails(env, rec);
+        const resolved = rules.some((r) => r.sourceId === "*")
+          ? await resolveComboDetails(env, rec)
+          : resolveComboWithSources(rec, sourceMap, Array.from(sourceMap.values()));
         if (resolved.nodes.length > MAX_NODES) {
           return json({ error: `节点数量超过上限（${MAX_NODES}）` }, 400);
         }
@@ -815,8 +970,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         if (!rec || rec.userId !== user.id) return json({ error: "组合订阅不存在" }, 404);
         const body = await readJsonBody(request);
         const rawItems = Array.isArray(body.items) ? body.items : [];
-        const { items } = await buildComboItems(env, rawItems, user.id);
         const rules = buildComboRules(body.rules);
+        const { items, sourceMap } = await buildComboItems(
+          env,
+          rawItems,
+          user.id,
+          rules.map((r) => r.sourceId)
+        );
         if (items.length === 0 && rules.length === 0) {
           return json({ error: "请至少选择一个节点或添加一条筛选规则" }, 400);
         }
@@ -825,10 +985,15 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         rec.items = items;
         rec.rules = rules.length ? rules : undefined;
         rec.dedupe = Boolean(body.dedupe);
+        if ("prefixes" in body) rec.prefixes = sanitizePrefixes(body.prefixes);
+        if ("sortMode" in body) rec.sortMode = sanitizeSortMode(body.sortMode);
+        if ("expiresAt" in body) rec.expiresAt = sanitizeExpiresAt(body.expiresAt);
         if (typeof body.enabled === "boolean") rec.enabled = body.enabled;
         rec.updatedAt = Date.now();
 
-        const resolved = await resolveComboDetails(env, rec);
+        const resolved = rules.some((r) => r.sourceId === "*")
+          ? await resolveComboDetails(env, rec)
+          : resolveComboWithSources(rec, sourceMap, Array.from(sourceMap.values()));
         if (resolved.nodes.length > MAX_NODES) {
           return json({ error: `节点数量超过上限（${MAX_NODES}）` }, 400);
         }
@@ -906,6 +1071,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             type,
             url: cleanUrl,
             nodes,
+            autoRefresh: r.autoRefresh !== false,
+            failCount: 0,
             createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
             updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : Date.now(),
           });
@@ -944,6 +1111,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             rules: rules.length ? rules : undefined,
             dedupe: Boolean(r.dedupe),
             enabled: r.enabled !== false,
+            prefixes: sanitizePrefixes(r.prefixes),
+            sortMode: sanitizeSortMode(r.sortMode),
+            expiresAt: sanitizeExpiresAt(r.expiresAt),
             nodeCount: globalSeen.size,
             createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
             updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : Date.now(),
@@ -986,10 +1156,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     let res: Response;
     try {
-      res = await handleRequest(request, env);
+      res = await handleRequest(request, env, ctx);
     } catch (e) {
       if (e instanceof HttpError) {
         res = json({ error: e.message }, e.status);
@@ -1008,7 +1178,10 @@ export default {
     ctx.waitUntil(
       (async () => {
         await ensureSchema(env);
-        await Promise.all([refreshAllOnlineSources(env), cleanupExpired(env)]);
+        await Promise.all([
+          refreshAllOnlineSources(env, undefined, { respectAutoRefresh: true }),
+          cleanupExpired(env),
+        ]);
       })()
     );
   },

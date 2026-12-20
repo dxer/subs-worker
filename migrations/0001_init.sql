@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS sources (
   node_count INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   last_fetched_at INTEGER,
+  auto_refresh INTEGER NOT NULL DEFAULT 1,
+  fail_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -63,6 +65,11 @@ CREATE TABLE IF NOT EXISTS combos (
   enabled INTEGER NOT NULL DEFAULT 1,
   node_count INTEGER NOT NULL DEFAULT 0,
   missing_count INTEGER NOT NULL DEFAULT 0,
+  prefixes_json TEXT,
+  sort_mode TEXT NOT NULL DEFAULT 'manual',
+  access_count INTEGER NOT NULL DEFAULT 0,
+  last_accessed_at INTEGER,
+  expires_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -76,7 +83,6 @@ CREATE TABLE IF NOT EXISTS combo_items (
   uri_pos INTEGER NOT NULL,
   PRIMARY KEY (combo_id, group_pos, uri_pos)
 );
-CREATE INDEX IF NOT EXISTS idx_combo_items_combo ON combo_items(combo_id, group_pos, uri_pos);
 
 CREATE TABLE IF NOT EXISTS combo_rules (
   combo_id TEXT NOT NULL REFERENCES combos(id) ON DELETE CASCADE,
@@ -101,5 +107,5 @@ CREATE TABLE IF NOT EXISTS legacy_subs (
   created_at INTEGER NOT NULL
 );
 
-INSERT INTO meta (key, value) VALUES ('schema_version', '1')
+INSERT INTO meta (key, value) VALUES ('schema_version', '2')
 ON CONFLICT(key) DO UPDATE SET value = excluded.value;

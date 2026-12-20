@@ -1,6 +1,6 @@
 import type { Env } from "./types";
 
-export const SCHEMA_VERSION = "1";
+export const SCHEMA_VERSION = "2";
 
 /**
  * D1 schema（与 migrations/0001_init.sql 保持一致）。
@@ -36,6 +36,8 @@ export const SCHEMA_STATEMENTS: string[] = [
     node_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     last_fetched_at INTEGER,
+    auto_refresh INTEGER NOT NULL DEFAULT 1,
+    fail_count INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -63,6 +65,11 @@ export const SCHEMA_STATEMENTS: string[] = [
     enabled INTEGER NOT NULL DEFAULT 1,
     node_count INTEGER NOT NULL DEFAULT 0,
     missing_count INTEGER NOT NULL DEFAULT 0,
+    prefixes_json TEXT,
+    sort_mode TEXT NOT NULL DEFAULT 'manual',
+    access_count INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at INTEGER,
+    expires_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -75,7 +82,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     uri_pos INTEGER NOT NULL,
     PRIMARY KEY (combo_id, group_pos, uri_pos)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_combo_items_combo ON combo_items(combo_id, group_pos, uri_pos)`,
+  `DROP INDEX IF EXISTS idx_combo_items_combo`,
   `CREATE TABLE IF NOT EXISTS combo_rules (
     combo_id TEXT NOT NULL REFERENCES combos(id) ON DELETE CASCADE,
     position INTEGER NOT NULL,
@@ -109,6 +116,16 @@ export function resetSchemaCacheForTests(): void {
   schemaVersionValue = null;
 }
 
+const UPGRADE_ALTERS: string[] = [
+  "ALTER TABLE sources ADD COLUMN auto_refresh INTEGER NOT NULL DEFAULT 1",
+  "ALTER TABLE sources ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE combos ADD COLUMN prefixes_json TEXT",
+  "ALTER TABLE combos ADD COLUMN sort_mode TEXT NOT NULL DEFAULT 'manual'",
+  "ALTER TABLE combos ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE combos ADD COLUMN last_accessed_at INTEGER",
+  "ALTER TABLE combos ADD COLUMN expires_at INTEGER",
+];
+
 async function initSchema(db: D1Database): Promise<void> {
   try {
     const row = await db
@@ -123,6 +140,14 @@ async function initSchema(db: D1Database): Promise<void> {
   }
   if (SCHEMA_STATEMENTS.length > 0) {
     await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+  }
+  // 幂等兼容从 v1 升级上来的已有数据库（已存在的列会抛 duplicate column，忽略即可）
+  for (const alter of UPGRADE_ALTERS) {
+    try {
+      await db.prepare(alter).run();
+    } catch {
+      /* column already exists */
+    }
   }
   await db
     .prepare(

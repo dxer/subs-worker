@@ -172,14 +172,28 @@ export const UI_HTML = `<!doctype html>
           <span id="comboMissingText"></span>
           <button id="comboCleanMissing" class="sm">清理失效节点</button>
         </div>
-        <div class="row">
-          <button id="comboCreate" class="primary">生成组合订阅</button>
-          <button id="comboPreviewBtn" type="button">预览最终节点</button>
-          <button id="comboCancel" class="hidden">取消编辑</button>
+        <div class="row combo-opts-row">
           <label class="check-inline">
             <input id="comboDedupe" type="checkbox">
             <span>按协议+地址+端口去重</span>
           </label>
+          <label class="opt-inline">
+            <span>排序</span>
+            <select id="comboSort" class="select-sm">
+              <option value="manual">默认顺序</option>
+              <option value="region">按地区</option>
+              <option value="name">按名称</option>
+            </select>
+          </label>
+          <label class="opt-inline">
+            <span>过期时间（可选）</span>
+            <input id="comboExpires" type="datetime-local" class="input-sm">
+          </label>
+        </div>
+        <div class="row">
+          <button id="comboCreate" class="primary">生成组合订阅</button>
+          <button id="comboPreviewBtn" type="button">预览最终节点</button>
+          <button id="comboCancel" class="hidden">取消编辑</button>
           <span id="comboSelCount" class="sel-count">已选 0</span>
           <span id="comboMsg" class="msg"></span>
         </div>

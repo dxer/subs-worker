@@ -7,7 +7,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "esbuild tests/worker.test.ts --bundle --platform=node --format=esm --target=node22 --outfile=tests/.bundle.mjs && node --test tests/.bundle.mjs && node -e \"require('fs').rmSync('tests/.bundle.mjs',{force:true})\"",
-    "bundle": "esbuild src/index.ts --bundle --platform=neutral --format=esm --target=es2022 --charset=utf8 --outfile=dist/worker.js"
+    "bundle": "esbuild src/index.ts --bundle --minify --platform=neutral --format=esm --target=es2022 --charset=utf8 --outfile=dist/worker.js"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241127.0",
