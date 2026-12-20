@@ -116,12 +116,13 @@ function buildLinks(origin: string, id: string) {
     clash: `${origin}/sub/${id}?target=clash`,
     clashProvider: `${origin}/sub/${id}?target=clash-provider`,
     singbox: `${origin}/sub/${id}?target=singbox`,
+    singboxNoTun: `${origin}/sub/${id}?target=singbox&tun=0`,
   };
 }
 
 function detectTarget(ua: string): "clash" | "singbox" | "base64" {
   const u = ua.toLowerCase();
-  if (u.includes("clash") || u.includes("mihomo") || u.includes("stash")) return "clash";
+  if (u.includes("clash") || u.includes("mihomo") || u.includes("stash") || u.includes("karing")) return "clash";
   if (u.includes("sing-box") || u.includes("singbox")) return "singbox";
   return "base64";
 }
@@ -168,12 +169,16 @@ async function serveSubscription(
     headers["content-type"] = "text/yaml; charset=utf-8";
     headers["profile-web-page-url"] = url.origin + "/";
   } else if (target === "clash" || target === "clashmeta" || target === "meta") {
-    body = buildClash(nodes);
+    const rules = url.searchParams.get("rules") === "lite" ? "lite" : "full";
+    const mirror = url.searchParams.get("mirror") === "ghfast" ? "ghfast" : "jsdelivr";
+    body = buildClash(nodes, { rules, mirror });
     headers["content-type"] = "text/yaml; charset=utf-8";
     headers["profile-web-page-url"] = url.origin + "/";
   } else if (target === "singbox" || target === "sing-box" || target === "sb") {
     const tun = url.searchParams.get("tun") !== "0";
-    body = buildSingbox(nodes, { tun });
+    const rules = url.searchParams.get("rules") === "lite" ? "lite" : "full";
+    const mirror = url.searchParams.get("mirror") === "ghfast" ? "ghfast" : "jsdelivr";
+    body = buildSingbox(nodes, { tun, rules, mirror });
     headers["content-type"] = "application/json; charset=utf-8";
   } else {
     body = buildBase64(nodes);
@@ -207,6 +212,7 @@ function sourceSummary(s: SourceSummary | SourceRecord) {
     nodeCount: "nodes" in s && Array.isArray(s.nodes) ? s.nodes.length : (s as SourceSummary).nodeCount,
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
+    lastFetchedAt: s.lastFetchedAt ?? null,
     lastError: s.lastError ?? null,
   };
 }
@@ -242,6 +248,8 @@ const VALID_PROXY_TYPES = new Set<ProxyType>([
   "hysteria2",
   "tuic",
   "anytls",
+  "trusttunnel",
+  "snell",
 ]);
 
 function buildComboRules(rawRules: unknown): ComboRule[] {
@@ -476,14 +484,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (method !== "GET") return json({ error: "方法不允许" }, 405);
       const cred = await getCredentials(env);
       const requiresSetupToken = Boolean(env.SETUP_TOKEN);
+      const legacyKvBound = Boolean(env.LEGACY_KV);
       if (!cred) {
-        return json({ authenticated: false, needsSetup: true, requiresSetupToken, user: null });
+        return json({ authenticated: false, needsSetup: true, requiresSetupToken, legacyKvBound, user: null });
       }
       const user = await getAuthUser(request, env);
       return json({
         authenticated: Boolean(user),
         needsSetup: false,
         requiresSetupToken: false,
+        legacyKvBound,
         user: user?.username ?? null,
       });
     }

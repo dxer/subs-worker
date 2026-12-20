@@ -17,12 +17,20 @@ export const UI_CLIENT_JS = `(function(){
   var CURRENT_USER = '';
   var PAGE_SIZE = 100;
   var TOAST_TIMER = null;
+  var PICKER_SEARCH_TIMER = null;
+  var SRC_QUERY = '';
+  var SRC_FILTER_TYPE = 'all';
+  var LEGACY_KV_BOUND = false;
+  var NEW_LINK_COMBO_ID = null;
+  var CONFIRM_RESOLVE = null;
+  var ALL_PROTOCOLS = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'tuic', 'anytls', 'trusttunnel', 'snell'];
   var FORMAT_KEY = 'subs_link_format';
   var LINK_TYPES = [
     { key: 'base64', label: 'Base64' },
     { key: 'clash', label: 'Clash' },
     { key: 'clashProvider', label: 'Clash Provider' },
-    { key: 'singbox', label: 'sing-box' }
+    { key: 'singbox', label: 'sing-box' },
+    { key: 'singboxNoTun', label: 'sing-box (无 TUN)' }
   ];
   var PREF_FORMAT = 'base64';
   try {
@@ -50,6 +58,67 @@ export const UI_CLIENT_JS = `(function(){
     box.className = 'toast' + (type ? (' ' + type) : '');
     if(TOAST_TIMER) clearTimeout(TOAST_TIMER);
     TOAST_TIMER = setTimeout(function(){ box.classList.add('hidden'); }, 2600);
+  }
+
+  function showConfirm(message, opts){
+    opts = opts || {};
+    var modal = $('confirmModal');
+    if(!modal) return Promise.resolve(confirm(message));
+    $('confirmTitle').textContent = opts.title || '请确认';
+    $('confirmText').textContent = message;
+    var okBtn = $('confirmOkBtn');
+    okBtn.textContent = opts.okText || '确定';
+    okBtn.className = opts.danger ? 'danger' : 'primary';
+    modal.classList.remove('hidden');
+    if(CONFIRM_RESOLVE){ CONFIRM_RESOLVE(false); CONFIRM_RESOLVE = null; }
+    return new Promise(function(resolve){
+      CONFIRM_RESOLVE = resolve;
+    });
+  }
+  function closeConfirm(result){
+    var modal = $('confirmModal');
+    if(modal) modal.classList.add('hidden');
+    if(CONFIRM_RESOLVE){
+      var fn = CONFIRM_RESOLVE;
+      CONFIRM_RESOLVE = null;
+      fn(Boolean(result));
+    }
+  }
+  $('confirmCancelBtn').addEventListener('click', function(){ closeConfirm(false); });
+  $('confirmOkBtn').addEventListener('click', function(){ closeConfirm(true); });
+
+  ['passModal', 'backupModal', 'qrModal', 'confirmModal'].forEach(function(id){
+    var mask = $(id);
+    if(!mask) return;
+    mask.addEventListener('click', function(e){
+      if(e.target !== mask) return;
+      if(id === 'confirmModal') closeConfirm(false);
+      else mask.classList.add('hidden');
+    });
+  });
+  document.addEventListener('keydown', function(e){
+    if(e.key !== 'Escape') return;
+    if(!$('confirmModal').classList.contains('hidden')){ closeConfirm(false); return; }
+    if(!$('qrModal').classList.contains('hidden')){ $('qrModal').classList.add('hidden'); return; }
+    if(!$('backupModal').classList.contains('hidden')){ $('backupModal').classList.add('hidden'); return; }
+    if(!$('passModal').classList.contains('hidden')){ $('passModal').classList.add('hidden'); return; }
+  });
+
+  function countByProtocol(nodes){
+    var map = {};
+    (nodes || []).forEach(function(n){
+      var t = n.type || 'other';
+      map[t] = (map[t] || 0) + 1;
+    });
+    return map;
+  }
+  function renderProtoSummary(container, nodes){
+    container.innerHTML = '';
+    var map = countByProtocol(nodes);
+    var keys = Object.keys(map).sort(function(a, b){ return map[b] - map[a]; });
+    keys.forEach(function(k){
+      container.appendChild(el('span', 'badge type-' + k, k + ' ' + map[k]));
+    });
   }
 
   function api(path, opts){
@@ -95,11 +164,56 @@ export const UI_CLIENT_JS = `(function(){
     $('login').classList.add('hidden');
     $('setup').classList.add('hidden');
     $('app').classList.remove('hidden');
-    $('who').textContent = CURRENT_USER ? ('已登录：' + CURRENT_USER) : '';
+    $('who').textContent = CURRENT_USER || '';
+    $('who').classList.toggle('hidden', !CURRENT_USER);
     setTab('subs', true);
     loadSources();
     loadCombos();
   }
+
+  function renderStats(){
+    var totalSources = SOURCES.length;
+    var onlineCount = 0;
+    var localCount = 0;
+    var totalNodes = 0;
+    var errSources = 0;
+    SOURCES.forEach(function(s){
+      if(s.type === 'online') onlineCount++; else localCount++;
+      totalNodes += (typeof s.nodeCount === 'number' ? s.nodeCount : 0);
+      if(s.lastError) errSources++;
+    });
+    var totalCombos = COMBOS.length;
+    var enabledCombos = 0;
+    var missingCombos = 0;
+    COMBOS.forEach(function(c){
+      if(c.enabled !== false) enabledCombos++;
+      if(c.missingCount > 0) missingCombos++;
+    });
+    var issues = errSources + missingCombos;
+    $('statSources').textContent = String(totalSources);
+    $('statSourcesSub').textContent = '本地 ' + localCount + ' · 在线 ' + onlineCount;
+    $('statNodes').textContent = String(totalNodes);
+    $('statCombos').textContent = String(totalCombos);
+    $('statCombosSub').textContent = '已启用 ' + enabledCombos;
+    $('statIssues').textContent = String(issues);
+    if(issues > 0){
+      var parts = [];
+      if(errSources) parts.push('订阅异常 ' + errSources);
+      if(missingCombos) parts.push('组合失效 ' + missingCombos);
+      $('statIssuesSub').textContent = parts.join(' · ');
+    } else {
+      $('statIssuesSub').textContent = '运行正常';
+    }
+    $('statIssuesCard').classList.toggle('has-issue', issues > 0);
+  }
+
+  $('statIssuesCard').addEventListener('click', function(){
+    var hasErrSrc = SOURCES.some(function(s){ return Boolean(s.lastError); });
+    var hasMissCombo = COMBOS.some(function(c){ return c.missingCount > 0; });
+    if(hasErrSrc) setTab('subs');
+    else if(hasMissCombo) setTab('combos');
+    else showToast('全部订阅与组合运行正常', 'ok');
+  });
 
   $('loginForm').addEventListener('submit', function(e){
     e.preventDefault();
@@ -139,12 +253,14 @@ export const UI_CLIENT_JS = `(function(){
   function setTab(t, force){
     if(!force && t !== CURRENT_TAB){
       if(CURRENT_TAB === 'subs' && EDITING_SOURCE_ID && DIRTY_SOURCE){
-        if(!confirm('正在编辑订阅且有未保存的修改，确定切换标签并放弃修改？')) return;
-        resetSourceEdit();
+        showConfirm('正在编辑订阅且有未保存的修改，确定切换标签并放弃修改？', { danger: true, okText: '放弃并切换' })
+          .then(function(ok){ if(ok){ resetSourceEdit(); setTab(t, true); } });
+        return;
       }
       if(CURRENT_TAB === 'combos' && EDITING_ID && DIRTY_COMBO){
-        if(!confirm('正在编辑组合订阅且有未保存的修改，确定切换标签并放弃修改？')) return;
-        resetComboEdit();
+        showConfirm('正在编辑组合订阅且有未保存的修改，确定切换标签并放弃修改？', { danger: true, okText: '放弃并切换' })
+          .then(function(ok){ if(ok){ resetComboEdit(); setTab(t, true); } });
+        return;
       }
     }
     CURRENT_TAB = t;
@@ -201,9 +317,12 @@ export const UI_CLIENT_JS = `(function(){
       if(!t){ msg.textContent = '请粘贴节点内容'; msg.className = 'msg err'; return; }
       body = { name: name, type: 'local', text: t };
     }
+    var btn = $('srcCreate');
+    if(btn.disabled) return;
     var editing = EDITING_SOURCE_ID;
     var path = editing ? ('/api/sources/' + editing) : '/api/sources';
     var method = editing ? 'PUT' : 'POST';
+    btn.disabled = true;
     msg.textContent = editing ? '保存中…' : '创建中…'; msg.className = 'msg';
     api(path, { method: method, body: JSON.stringify(body) }).then(function(d){
       msg.textContent = editing ? '已保存' : '创建成功'; msg.className = 'msg ok';
@@ -211,7 +330,8 @@ export const UI_CLIENT_JS = `(function(){
       upsertSource(d);
       loadCombos();
       showToast(editing ? '订阅已保存' : '订阅创建成功', 'ok');
-    }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; });
+    }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; })
+      .finally(function(){ btn.disabled = false; });
   }
   $('srcCreate').addEventListener('click', createSource);
   $('srcCancel').addEventListener('click', function(){ resetSourceEdit(); });
@@ -244,8 +364,14 @@ export const UI_CLIENT_JS = `(function(){
       head.appendChild(closeBtn);
       box.appendChild(head);
       if(errors.length){
-        box.appendChild(el('div', 'err-text', '忽略 ' + errors.length + ' 条无效项'));
+        box.appendChild(el('div', 'err-text', '忽略 ' + errors.length + ' 条无效项：'));
+        var errBox = el('div', 'preview-errors');
+        errors.forEach(function(err){ errBox.appendChild(el('div', null, String(err))); });
+        box.appendChild(errBox);
       }
+      var protoWrap = el('div', 'proto-summary');
+      renderProtoSummary(protoWrap, nodes);
+      if(nodes.length) box.appendChild(protoWrap);
       var list = el('div', 'gnodes');
       var limit = Math.min(nodes.length, 30);
       for(var i = 0; i < limit; i++) list.appendChild(readonlyNode(nodes[i]));
@@ -274,6 +400,7 @@ export const UI_CLIENT_JS = `(function(){
       $('srcCreate').textContent = '保存修改';
       $('srcCancel').classList.remove('hidden');
       $('srcPreviewBox').classList.add('hidden');
+      $('srcFormCard').classList.add('editing');
       msg.textContent = ''; msg.className = 'msg';
       setTab('subs', true);
       if($('srcName') && $('srcName').scrollIntoView) $('srcName').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -298,6 +425,7 @@ export const UI_CLIENT_JS = `(function(){
     $('srcCreate').textContent = '创建订阅';
     $('srcCancel').classList.add('hidden');
     $('srcPreviewBox').classList.add('hidden');
+    $('srcFormCard').classList.remove('editing');
     setSrcType('local');
   }
 
@@ -305,6 +433,7 @@ export const UI_CLIENT_JS = `(function(){
     api('/api/sources').then(function(list){
       SOURCES = list || [];
       $('srcCount').textContent = SOURCES.length;
+      renderStats();
       renderSources();
       if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); }
     }).catch(function(e){
@@ -325,12 +454,14 @@ export const UI_CLIENT_JS = `(function(){
       nodeCount: typeof d.nodeCount === 'number' ? d.nodeCount : ((d.nodes && d.nodes.length) || 0),
       createdAt: d.createdAt,
       updatedAt: d.updatedAt,
+      lastFetchedAt: d.lastFetchedAt || null,
       lastError: d.lastError || null
     };
     var i = -1;
     for(var k = 0; k < SOURCES.length; k++){ if(SOURCES[k].id === d.id){ i = k; break; } }
     if(i >= 0) SOURCES[i] = summary; else SOURCES.unshift(summary);
     $('srcCount').textContent = SOURCES.length;
+    renderStats();
     renderSources();
     if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); }
   }
@@ -340,31 +471,88 @@ export const UI_CLIENT_JS = `(function(){
     row.appendChild(el('span', 'badge type-' + n.type, n.type));
     row.appendChild(el('span', 'node-name', n.name || n.server));
     row.appendChild(el('span', 'node-addr', n.server + ':' + n.port));
+    if(n.uri){
+      var cp = el('button', 'gnode-copy', '复制');
+      cp.title = '复制该节点链接';
+      cp.addEventListener('click', function(e){
+        e.preventDefault();
+        e.stopPropagation();
+        copyText(n.uri, cp, '节点链接已复制到剪贴板');
+      });
+      row.appendChild(cp);
+    }
     return row;
   }
 
-  function renderNodePage(container, nodes, limit){
+  function renderNodePage(container, nodes, limit, query){
     container.innerHTML = '';
-    var shown = Math.min(nodes.length, limit);
-    for(var i = 0; i < shown; i++) container.appendChild(readonlyNode(nodes[i]));
-    if(nodes.length > shown){
-      var more = el('button', 'sm more-btn', '显示更多（已显示 ' + shown + ' / ' + nodes.length + '）');
-      more.addEventListener('click', function(){ renderNodePage(container, nodes, limit + PAGE_SIZE); });
+    var q = (query || '').trim().toLowerCase();
+    var filtered = q ? nodes.filter(function(n){ return matchNode(n, q); }) : nodes;
+    if(!filtered.length){
+      container.appendChild(el('div', 'muted', q ? '无匹配节点' : '暂无节点'));
+      return;
+    }
+    var shown = Math.min(filtered.length, limit);
+    for(var i = 0; i < shown; i++) container.appendChild(readonlyNode(filtered[i]));
+    if(filtered.length > shown){
+      var more = el('button', 'sm more-btn', '显示更多（已显示 ' + shown + ' / ' + filtered.length + '）');
+      more.addEventListener('click', function(){ renderNodePage(container, nodes, limit + PAGE_SIZE, query); });
       container.appendChild(more);
     }
   }
+
+  function renderSourceNodesPanel(panel, nodes){
+    panel.innerHTML = '';
+    var proto = el('div', 'proto-summary');
+    renderProtoSummary(proto, nodes);
+    panel.appendChild(proto);
+
+    var tools = el('div', 'node-tools');
+    var search = document.createElement('input');
+    search.className = 'input';
+    search.placeholder = '筛选此订阅内节点（名称/地址/协议）…';
+    tools.appendChild(search);
+    panel.appendChild(tools);
+
+    var list = el('div', 'gnodes');
+    panel.appendChild(list);
+    renderNodePage(list, nodes, PAGE_SIZE, '');
+    search.addEventListener('input', function(){
+      renderNodePage(list, nodes, PAGE_SIZE, search.value);
+    });
+  }
+
+  $('srcSearch').addEventListener('input', function(){
+    SRC_QUERY = $('srcSearch').value.trim().toLowerCase();
+    renderSources();
+  });
+  $('srcTypeFilter').addEventListener('change', function(){
+    SRC_FILTER_TYPE = $('srcTypeFilter').value || 'all';
+    renderSources();
+  });
 
   function renderSources(){
     var box = $('srcList');
     box.innerHTML = '';
     if(!SOURCES.length){ box.appendChild(el('p', 'muted', '暂无订阅，请先创建一个')); return; }
-    SOURCES.forEach(function(s){
-      var card = el('div', 'sub');
+    var visible = SOURCES.filter(function(s){
+      if(SRC_FILTER_TYPE !== 'all' && s.type !== SRC_FILTER_TYPE) return false;
+      if(!SRC_QUERY) return true;
+      var hay = ((s.name || '') + ' ' + (s.url || '')).toLowerCase();
+      return hay.indexOf(SRC_QUERY) >= 0;
+    });
+    if(!visible.length){ box.appendChild(el('p', 'muted', '没有匹配的订阅')); return; }
+    visible.forEach(function(s){
+      var card = el('div', 'sub' + (s.lastError ? ' sub-err' : ''));
       var head = el('div', 'sub-head');
       head.appendChild(el('strong', null, s.name));
       head.appendChild(el('span', 'badge', s.type === 'online' ? '在线' : '本地'));
       if(s.lastError) head.appendChild(el('span', 'badge err', '刷新异常'));
-      head.appendChild(el('span', 'muted', s.nodeCount + ' 个节点 · ' + new Date(s.updatedAt).toLocaleString('zh-CN')));
+      var meta = s.nodeCount + ' 个节点 · 更新 ' + new Date(s.updatedAt).toLocaleString('zh-CN');
+      if(s.type === 'online' && s.lastFetchedAt){
+        meta += ' · 拉取 ' + new Date(s.lastFetchedAt).toLocaleString('zh-CN');
+      }
+      head.appendChild(el('span', 'muted', meta));
       if(s.type === 'online'){
         var rb = el('button', 'sm', '刷新');
         rb.addEventListener('click', function(){ refreshSource(s.id, rb); });
@@ -374,30 +562,37 @@ export const UI_CLIENT_JS = `(function(){
       edit.addEventListener('click', function(){ startEditSource(s); });
       head.appendChild(edit);
       var del = el('button', 'sm danger', '删除');
-      del.addEventListener('click', function(){ if(confirm('删除订阅「' + s.name + '」？')) removeSource(s.id); });
+      del.addEventListener('click', function(){
+        showConfirm('删除订阅「' + s.name + '」？关联的组合订阅将失去这些节点', { danger: true, okText: '删除' })
+          .then(function(ok){ if(ok) removeSource(s.id); });
+      });
       head.appendChild(del);
       card.appendChild(head);
-      if(s.type === 'online' && s.url){ card.appendChild(el('div', 'muted', 'URL：' + s.url)); }
+      if(s.type === 'online' && s.url){
+        var urlEl = el('div', 'sub-url', s.url);
+        urlEl.title = s.url;
+        card.appendChild(urlEl);
+      }
       if(s.lastError){ card.appendChild(el('div', 'err-text', '上次刷新失败：' + s.lastError)); }
 
       var d = document.createElement('details');
       var sum = document.createElement('summary');
       sum.textContent = '查看节点 (' + s.nodeCount + ')';
       d.appendChild(sum);
-      var nl = el('div', 'gnodes');
-      d.appendChild(nl);
+      var panel = el('div');
+      d.appendChild(panel);
       d.addEventListener('toggle', function(){
         if(!d.open) return;
         if(SOURCE_NODES[s.id]){
-          renderNodePage(nl, SOURCE_NODES[s.id], PAGE_SIZE);
+          renderSourceNodesPanel(panel, SOURCE_NODES[s.id]);
         } else {
-          nl.innerHTML = '';
-          nl.appendChild(el('div', 'muted', '加载中…'));
+          panel.innerHTML = '';
+          panel.appendChild(el('div', 'muted', '加载中…'));
           ensureSourceNodes(s.id).then(function(nodes){
-            renderNodePage(nl, nodes, PAGE_SIZE);
+            renderSourceNodesPanel(panel, nodes);
           }).catch(function(e){
-            nl.innerHTML = '';
-            nl.appendChild(el('div', 'err-text', e.message));
+            panel.innerHTML = '';
+            panel.appendChild(el('div', 'err-text', e.message));
           });
         }
       });
@@ -436,6 +631,7 @@ export const UI_CLIENT_JS = `(function(){
         delete SOURCE_NODES[id];
         delete SEL[id];
         $('srcCount').textContent = SOURCES.length;
+        renderStats();
         renderSources();
         if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); }
         loadCombos();
@@ -445,6 +641,40 @@ export const UI_CLIENT_JS = `(function(){
   }
 
   /* ----------------------------- 动态筛选规则 ----------------------------- */
+
+  function splitKw(pattern){
+    if(!pattern) return [];
+    return String(pattern).split('|').map(function(s){ return s.trim().toLowerCase(); }).filter(Boolean);
+  }
+  function matchRuleNodesLocal(nodes, rule){
+    var inc = splitKw(rule.include);
+    var exc = splitKw(rule.exclude);
+    var types = (rule.types && rule.types.length) ? rule.types : null;
+    return (nodes || []).filter(function(n){
+      if(types && types.indexOf(n.type) < 0) return false;
+      var hay = ((n.name || '') + ' ' + (n.server || '')).toLowerCase();
+      if(inc.length && !inc.some(function(kw){ return hay.indexOf(kw) >= 0; })) return false;
+      if(exc.length && exc.some(function(kw){ return hay.indexOf(kw) >= 0; })) return false;
+      return true;
+    });
+  }
+  function countRuleMatchesLocal(rule){
+    var targets = rule.sourceId === '*' ? SOURCES : SOURCES.filter(function(s){ return s.id === rule.sourceId; });
+    if(!targets.length) return { count: 0, unloaded: 0 };
+    var count = 0;
+    var unloaded = 0;
+    targets.forEach(function(s){
+      var nodes = SOURCE_NODES[s.id];
+      if(!nodes){ unloaded++; return; }
+      count += matchRuleNodesLocal(nodes, rule).length;
+    });
+    return { count: count, unloaded: unloaded };
+  }
+  function ruleMatchText(rule){
+    var r = countRuleMatchesLocal(rule);
+    if(r.unloaded > 0) return '已加载源命中 ' + r.count + ' 个（' + r.unloaded + ' 个源待加载）';
+    return '命中 ' + r.count + ' 个节点';
+  }
 
   $('addRuleBtn').addEventListener('click', function(){
     RULES.push({ sourceId: '*', include: '', exclude: '', types: [] });
@@ -461,6 +691,10 @@ export const UI_CLIENT_JS = `(function(){
     }
     RULES.forEach(function(rule, idx){
       var row = el('div', 'rule-row');
+      var main = el('div', 'rule-main');
+      var matchBadge = el('span', 'rule-match', ruleMatchText(rule));
+      var updateMatch = function(){ matchBadge.textContent = ruleMatchText(rule); };
+
       var srcSel = document.createElement('select');
       srcSel.className = 'select-sm';
       var allOpt = document.createElement('option');
@@ -474,35 +708,29 @@ export const UI_CLIENT_JS = `(function(){
         srcSel.appendChild(o);
       });
       srcSel.value = rule.sourceId || '*';
-      srcSel.addEventListener('change', function(){ rule.sourceId = srcSel.value; DIRTY_COMBO = true; });
-      row.appendChild(srcSel);
+      srcSel.addEventListener('change', function(){
+        rule.sourceId = srcSel.value;
+        DIRTY_COMBO = true;
+        if(rule.sourceId !== '*' && !SOURCE_NODES[rule.sourceId]){
+          ensureSourceNodes(rule.sourceId).then(updateMatch).catch(function(){});
+        }
+        updateMatch();
+      });
+      main.appendChild(srcSel);
 
       var inc = document.createElement('input');
       inc.className = 'input';
       inc.placeholder = '包含关键词（如 HK|香港）';
       inc.value = rule.include || '';
-      inc.addEventListener('input', function(){ rule.include = inc.value; DIRTY_COMBO = true; });
-      row.appendChild(inc);
+      inc.addEventListener('input', function(){ rule.include = inc.value; DIRTY_COMBO = true; updateMatch(); });
+      main.appendChild(inc);
 
       var exc = document.createElement('input');
       exc.className = 'input';
       exc.placeholder = '排除关键词（如 倍率|官网）';
       exc.value = rule.exclude || '';
-      exc.addEventListener('input', function(){ rule.exclude = exc.value; DIRTY_COMBO = true; });
-      row.appendChild(exc);
-
-      var tp = document.createElement('input');
-      tp.className = 'input';
-      tp.placeholder = '协议过滤（如 hy2,vless 留空不限）';
-      tp.value = (rule.types || []).join(',');
-      tp.addEventListener('input', function(){
-        rule.types = tp.value.split(/[,，\s]+/).map(function(x){
-          var t = x.trim().toLowerCase();
-          return t === 'hy2' ? 'hysteria2' : t;
-        }).filter(Boolean);
-        DIRTY_COMBO = true;
-      });
-      row.appendChild(tp);
+      exc.addEventListener('input', function(){ rule.exclude = exc.value; DIRTY_COMBO = true; updateMatch(); });
+      main.appendChild(exc);
 
       var del = el('button', 'sm danger', '移除');
       del.addEventListener('click', function(){
@@ -510,7 +738,30 @@ export const UI_CLIENT_JS = `(function(){
         DIRTY_COMBO = true;
         renderRules();
       });
-      row.appendChild(del);
+      main.appendChild(del);
+      row.appendChild(main);
+
+      var meta = el('div', 'rule-meta');
+      var chips = el('div', 'proto-chips');
+      chips.appendChild(el('span', 'muted', '协议：'));
+      ALL_PROTOCOLS.forEach(function(pt){
+        var active = Array.isArray(rule.types) && rule.types.indexOf(pt) >= 0;
+        var chip = el('button', 'proto-chip' + (active ? ' active' : ''), pt === 'hysteria2' ? 'hy2' : pt);
+        chip.type = 'button';
+        chip.addEventListener('click', function(){
+          if(!Array.isArray(rule.types)) rule.types = [];
+          var i = rule.types.indexOf(pt);
+          if(i >= 0) rule.types.splice(i, 1);
+          else rule.types.push(pt);
+          chip.classList.toggle('active', i < 0);
+          DIRTY_COMBO = true;
+          updateMatch();
+        });
+        chips.appendChild(chip);
+      });
+      meta.appendChild(chips);
+      meta.appendChild(matchBadge);
+      row.appendChild(meta);
       box.appendChild(row);
     });
   }
@@ -526,7 +777,7 @@ export const UI_CLIENT_JS = `(function(){
     }
     if(toLoad.length){
       Promise.all(toLoad.map(function(id){ return ensureSourceNodes(id).catch(function(){ return []; }); }))
-        .then(function(){ if(CURRENT_TAB === 'combos') renderPicker(); });
+        .then(function(){ if(CURRENT_TAB === 'combos'){ renderPicker(); renderRules(); } });
     }
   }
 
@@ -560,9 +811,12 @@ export const UI_CLIENT_JS = `(function(){
   }
 
   $('comboCleanMissing').addEventListener('click', function(){
+    var skippedUnloaded = 0;
     Object.keys(SEL).forEach(function(sid){
+      var exists = SOURCES.some(function(s){ return s.id === sid; });
+      if(!exists){ delete SEL[sid]; return; }
       var nodes = SOURCE_NODES[sid];
-      if(!nodes){ delete SEL[sid]; return; }
+      if(!nodes){ skippedUnloaded++; return; }
       var set = {};
       nodes.forEach(function(n){ set[n.uri] = true; });
       Object.keys(SEL[sid]).forEach(function(uri){ if(!set[uri]) delete SEL[sid][uri]; });
@@ -570,17 +824,25 @@ export const UI_CLIENT_JS = `(function(){
     });
     DIRTY_COMBO = true;
     renderPicker();
+    if(skippedUnloaded > 0){
+      showToast('已清理已加载源的失效节点；另有 ' + skippedUnloaded + ' 个源尚未加载完成，已保留勾选', 'ok');
+    } else {
+      showToast('已清理失效节点', 'ok');
+    }
   });
 
   $('pickerSearch').addEventListener('input', function(){
-    PICKER_QUERY = $('pickerSearch').value.trim().toLowerCase();
-    if(PICKER_QUERY){
-      SOURCES.forEach(function(s){
-        EXPANDED_GROUPS[s.id] = true;
-        if(!SOURCE_NODES[s.id]) ensureSourceNodes(s.id).then(function(){ renderPicker(); }).catch(function(){});
-      });
-    }
-    renderPicker();
+    if(PICKER_SEARCH_TIMER) clearTimeout(PICKER_SEARCH_TIMER);
+    PICKER_SEARCH_TIMER = setTimeout(function(){
+      PICKER_QUERY = $('pickerSearch').value.trim().toLowerCase();
+      if(PICKER_QUERY){
+        SOURCES.forEach(function(s){
+          EXPANDED_GROUPS[s.id] = true;
+          if(!SOURCE_NODES[s.id]) ensureSourceNodes(s.id).then(function(){ renderPicker(); }).catch(function(){});
+        });
+      }
+      renderPicker();
+    }, 150);
   });
   $('pickerExpandAll').addEventListener('click', function(){
     SOURCES.forEach(function(s){
@@ -642,7 +904,8 @@ export const UI_CLIENT_JS = `(function(){
       });
       head.appendChild(gname);
       head.appendChild(el('span', 'badge', s.type === 'online' ? '在线' : '本地'));
-      head.appendChild(el('span', 'muted', '已选 ' + selInGroup + ' / ' + s.nodeCount));
+      var selCountSpan = el('span', 'muted', '已选 ' + selInGroup + ' / ' + s.nodeCount);
+      head.appendChild(selCountSpan);
 
       var actions = el('div', 'group-actions');
       var invBtn = el('button', 'sm', '反选');
@@ -700,7 +963,11 @@ export const UI_CLIENT_JS = `(function(){
                   if(Object.keys(SEL[s.id]).length === 0) delete SEL[s.id];
                 }
                 DIRTY_COMBO = true;
+                var curSel = SEL[s.id] || {};
+                selCountSpan.textContent = '已选 ' + Object.keys(curSel).length + ' / ' + s.nodeCount;
+                all.checked = nodes && filtered.length > 0 && filtered.every(function(item){ return curSel[item.uri]; });
                 updateSelCount();
+                updateMissingBanner();
               });
               row.appendChild(cb);
               row.appendChild(el('span', 'badge type-' + n.type, n.type));
@@ -777,6 +1044,76 @@ export const UI_CLIENT_JS = `(function(){
     return wrap;
   }
 
+  $('comboPreviewBtn').addEventListener('click', function(){
+    var box = $('comboPreviewBox');
+    var dedupe = $('comboDedupe').checked;
+    var needIds = {};
+    var needAll = RULES.some(function(r){ return r.sourceId === '*'; });
+    if(needAll){
+      SOURCES.forEach(function(s){ if(!SOURCE_NODES[s.id]) needIds[s.id] = true; });
+    } else {
+      Object.keys(SEL).forEach(function(sid){ if(!SOURCE_NODES[sid]) needIds[sid] = true; });
+      RULES.forEach(function(r){ if(r.sourceId && r.sourceId !== '*' && !SOURCE_NODES[r.sourceId]) needIds[r.sourceId] = true; });
+    }
+    var toLoad = Object.keys(needIds);
+    var btn = $('comboPreviewBtn');
+    btn.disabled = true; btn.textContent = '计算中…';
+    Promise.all(toLoad.map(function(id){ return ensureSourceNodes(id).catch(function(){ return []; }); }))
+      .then(function(){
+        var out = [];
+        var seenUri = {};
+        var seenEp = {};
+        var missing = 0;
+        var pushNode = function(node){
+          if(seenUri[node.uri]) return;
+          if(dedupe){
+            var ep = node.type + '|' + (node.server || '').toLowerCase() + '|' + node.port;
+            if(seenEp[ep]) return;
+            seenEp[ep] = true;
+          }
+          seenUri[node.uri] = true;
+          out.push(node);
+        };
+        Object.keys(SEL).forEach(function(sid){
+          var nodes = SOURCE_NODES[sid];
+          var uris = Object.keys(SEL[sid]);
+          if(!nodes){ missing += uris.length; return; }
+          var byUri = {};
+          nodes.forEach(function(n){ if(!byUri[n.uri]) byUri[n.uri] = n; });
+          uris.forEach(function(u){ if(!byUri[u]) missing++; else pushNode(byUri[u]); });
+        });
+        RULES.forEach(function(rule){
+          var targets = rule.sourceId === '*' ? SOURCES : SOURCES.filter(function(s){ return s.id === rule.sourceId; });
+          targets.forEach(function(s){
+            var nodes = SOURCE_NODES[s.id] || [];
+            matchRuleNodesLocal(nodes, rule).forEach(pushNode);
+          });
+        });
+
+        box.innerHTML = '';
+        box.classList.remove('hidden');
+        var head = el('div', 'preview-head');
+        head.appendChild(el('strong', null, '最终节点预览（共 ' + out.length + ' 个' + (missing ? '，失效 ' + missing + ' 个' : '') + (dedupe ? '，已去重' : '') + '）'));
+        var closeBtn = el('button', 'sm', '收起');
+        closeBtn.addEventListener('click', function(){ box.classList.add('hidden'); });
+        head.appendChild(closeBtn);
+        box.appendChild(head);
+        if(out.length){
+          var proto = el('div', 'proto-summary');
+          renderProtoSummary(proto, out);
+          box.appendChild(proto);
+          var list = el('div', 'gnodes');
+          var limit = Math.min(out.length, 50);
+          for(var i = 0; i < limit; i++) list.appendChild(readonlyNode(out[i]));
+          if(out.length > limit) list.appendChild(el('div', 'muted', '仅预览前 50 个，实际导出共 ' + out.length + ' 个'));
+          box.appendChild(list);
+        } else {
+          box.appendChild(el('div', 'muted', '当前选择与规则未匹配到任何节点'));
+        }
+      })
+      .finally(function(){ btn.disabled = false; btn.textContent = '预览最终节点'; });
+  });
+
   function createCombo(){
     var items = [];
     Object.keys(SEL).forEach(function(sid){
@@ -788,12 +1125,15 @@ export const UI_CLIENT_JS = `(function(){
       showToast('请至少勾选一个节点或添加一条筛选规则', 'err');
       return;
     }
+    var btn = $('comboCreate');
+    if(btn.disabled) return;
     var name = $('comboName').value.trim();
     var dedupe = $('comboDedupe').checked;
     var msg = $('comboMsg');
     var editing = EDITING_ID;
     var path = editing ? ('/api/combos/' + editing) : '/api/combos';
     var method = editing ? 'PUT' : 'POST';
+    btn.disabled = true;
     msg.textContent = editing ? '保存中…' : '生成中…'; msg.className = 'msg';
     api(path, {
       method: method,
@@ -801,6 +1141,7 @@ export const UI_CLIENT_JS = `(function(){
     }).then(function(d){
       var box = $('comboNewLinks');
       box.innerHTML = '';
+      NEW_LINK_COMBO_ID = d.id;
       box.appendChild(el('div', 'links-title', '组合订阅「' + d.name + '」' + (editing ? '已更新' : '已生成') + '（' + d.nodeCount + ' 个节点）'));
       box.appendChild(makeLinkPicker(d));
       resetComboEdit();
@@ -808,7 +1149,8 @@ export const UI_CLIENT_JS = `(function(){
       msg.className = 'msg ok';
       syncCombo(d);
       showToast(editing ? '组合订阅已更新' : '组合订阅已生成', 'ok');
-    }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; });
+    }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; })
+      .finally(function(){ btn.disabled = false; });
   }
   $('comboCreate').addEventListener('click', createCombo);
   $('comboCancel').addEventListener('click', function(){ resetComboEdit(); });
@@ -836,6 +1178,7 @@ export const UI_CLIENT_JS = `(function(){
     $('comboFormTitle').textContent = '编辑组合订阅';
     $('comboCreate').textContent = '保存修改';
     $('comboCancel').classList.remove('hidden');
+    $('comboFormCard').classList.add('editing');
     $('comboMsg').textContent = ''; $('comboMsg').className = 'msg';
     setTab('combos', true);
     prefetchNeededForPicker();
@@ -854,6 +1197,8 @@ export const UI_CLIENT_JS = `(function(){
     $('comboFormTitle').textContent = '新建组合订阅';
     $('comboCreate').textContent = '生成组合订阅';
     $('comboCancel').classList.add('hidden');
+    $('comboPreviewBox').classList.add('hidden');
+    $('comboFormCard').classList.remove('editing');
     renderPicker();
     renderRules();
   }
@@ -862,6 +1207,7 @@ export const UI_CLIENT_JS = `(function(){
     api('/api/combos').then(function(list){
       COMBOS = list || [];
       $('comboCount').textContent = COMBOS.length;
+      renderStats();
       renderCombos();
     }).catch(function(e){
       var box = $('comboList'); box.innerHTML = '';
@@ -875,6 +1221,7 @@ export const UI_CLIENT_JS = `(function(){
     for(var k = 0; k < COMBOS.length; k++){ if(COMBOS[k].id === targetId){ i = k; break; } }
     if(i >= 0) COMBOS[i] = d; else COMBOS.unshift(d);
     $('comboCount').textContent = COMBOS.length;
+    renderStats();
     renderCombos();
   }
 
@@ -883,36 +1230,49 @@ export const UI_CLIENT_JS = `(function(){
     box.innerHTML = '';
     if(!COMBOS.length){ box.appendChild(el('p', 'muted', '暂无组合订阅')); return; }
     COMBOS.forEach(function(c){
-      var card = el('div', 'sub');
+      var card = el('div', 'sub' + (c.enabled === false ? ' sub-paused' : ''));
       var head = el('div', 'sub-head');
       head.appendChild(el('strong', null, c.name));
       if(c.enabled === false) head.appendChild(el('span', 'badge err', '已暂停'));
       if(c.rules && c.rules.length) head.appendChild(el('span', 'badge', '规则 ×' + c.rules.length));
-      if(c.missingCount > 0) head.appendChild(el('span', 'badge warn', '失效 ' + c.missingCount));
+      if(c.dedupe) head.appendChild(el('span', 'badge', '已去重'));
+      if(c.missingCount > 0){
+        var missBtn = el('button', 'badge warn badge-btn', '失效 ' + c.missingCount);
+        missBtn.title = '点击编辑并清理失效节点';
+        missBtn.addEventListener('click', function(){ startEditCombo(c); });
+        head.appendChild(missBtn);
+      }
       head.appendChild(el('span', 'muted', c.nodeCount + ' 个节点 · ' + new Date(c.createdAt).toLocaleString('zh-CN')));
+      card.appendChild(head);
 
-      var picker = makeLinkPicker(c);
-      head.appendChild(picker);
+      var actRow = el('div', 'sub-actions');
+      actRow.appendChild(makeLinkPicker(c));
 
+      var btns = el('div', 'sub-btns');
       var tog = el('button', 'sm', c.enabled === false ? '启用' : '暂停');
       tog.addEventListener('click', function(){ toggleCombo(c); });
-      head.appendChild(tog);
+      btns.appendChild(tog);
 
       var rot = el('button', 'sm', '重置链接');
       rot.addEventListener('click', function(){
-        if(confirm('重置组合「' + c.name + '」的订阅链接？旧链接将立即失效')) rotateCombo(c.id);
+        showConfirm('重置组合「' + c.name + '」的订阅链接？旧链接将立即失效', { danger: true, okText: '重置链接' })
+          .then(function(ok){ if(ok) rotateCombo(c.id); });
       });
-      head.appendChild(rot);
+      btns.appendChild(rot);
 
       var edit = el('button', 'sm', '编辑');
       edit.addEventListener('click', function(){ startEditCombo(c); });
-      head.appendChild(edit);
+      btns.appendChild(edit);
 
       var del = el('button', 'sm danger', '删除');
-      del.addEventListener('click', function(){ if(confirm('删除组合订阅「' + c.name + '」？链接会立即失效')) removeCombo(c.id); });
-      head.appendChild(del);
+      del.addEventListener('click', function(){
+        showConfirm('删除组合订阅「' + c.name + '」？链接会立即失效', { danger: true, okText: '删除' })
+          .then(function(ok){ if(ok) removeCombo(c.id); });
+      });
+      btns.appendChild(del);
 
-      card.appendChild(head);
+      actRow.appendChild(btns);
+      card.appendChild(actRow);
       box.appendChild(card);
     });
   }
@@ -930,6 +1290,13 @@ export const UI_CLIENT_JS = `(function(){
   function rotateCombo(id){
     api('/api/combos/' + id + '/rotate', { method: 'POST' })
       .then(function(d){
+        if(NEW_LINK_COMBO_ID === id){
+          NEW_LINK_COMBO_ID = d.id;
+          var box = $('comboNewLinks');
+          box.innerHTML = '';
+          box.appendChild(el('div', 'links-title', '组合订阅「' + d.name + '」已重置链接'));
+          box.appendChild(makeLinkPicker(d));
+        }
         syncCombo(d, id);
         showToast('已生成新订阅链接，旧链接已失效', 'ok');
       })
@@ -939,8 +1306,13 @@ export const UI_CLIENT_JS = `(function(){
   function removeCombo(id){
     api('/api/combos/' + id, { method: 'DELETE' }).then(function(){
       if(EDITING_ID === id) resetComboEdit();
+      if(NEW_LINK_COMBO_ID === id){
+        NEW_LINK_COMBO_ID = null;
+        $('comboNewLinks').innerHTML = '';
+      }
       COMBOS = COMBOS.filter(function(c){ return c.id !== id; });
       $('comboCount').textContent = COMBOS.length;
+      renderStats();
       renderCombos();
       showToast('已删除组合订阅', 'ok');
     }).catch(function(e){ showToast(e.message, 'err'); });
@@ -996,7 +1368,7 @@ export const UI_CLIENT_JS = `(function(){
       body: JSON.stringify({ username: username, oldPassword: oldPassword, newPassword: p1 })
     }).then(function(d){
       CURRENT_USER = (d && d.user) || username;
-      $('who').textContent = '已登录：' + CURRENT_USER;
+      $('who').textContent = CURRENT_USER;
       msg.textContent = '修改成功'; msg.className = 'msg ok';
       setTimeout(function(){ $('passModal').classList.add('hidden'); }, 800);
     }).catch(function(err){
@@ -1032,19 +1404,22 @@ export const UI_CLIENT_JS = `(function(){
 
   $('migrateKvBtn').addEventListener('click', function(){
     var msg = $('backupMsg');
-    if(!confirm('确认把旧 KV 中的订阅源、组合订阅与遗留链接迁移到当前数据库？')) return;
-    msg.textContent = '迁移中…'; msg.className = 'msg';
-    api('/api/migrate-kv', { method: 'POST' }).then(function(res){
-      SOURCE_NODES = {};
-      SEL = {};
-      loadSources();
-      loadCombos();
-      msg.textContent = '迁移完成：' + res.sources + ' 个订阅，' + res.combos + ' 个组合，' + res.legacySubs + ' 个旧链接';
-      msg.className = 'msg ok';
-    }).catch(function(e){
-      msg.textContent = (e && e.message) || '迁移失败';
-      msg.className = 'msg err';
-    });
+    showConfirm('确认把旧 KV 中的订阅源、组合订阅与遗留链接迁移到当前数据库？', { okText: '开始迁移' })
+      .then(function(ok){
+        if(!ok) return;
+        msg.textContent = '迁移中…'; msg.className = 'msg';
+        api('/api/migrate-kv', { method: 'POST' }).then(function(res){
+          SOURCE_NODES = {};
+          SEL = {};
+          loadSources();
+          loadCombos();
+          msg.textContent = '迁移完成：' + res.sources + ' 个订阅，' + res.combos + ' 个组合，' + res.legacySubs + ' 个旧链接';
+          msg.className = 'msg ok';
+        }).catch(function(e){
+          msg.textContent = (e && e.message) || '迁移失败';
+          msg.className = 'msg err';
+        });
+      });
   });
 
   $('importBtn').addEventListener('click', function(){
@@ -1053,28 +1428,39 @@ export const UI_CLIENT_JS = `(function(){
     var file = fileInput.files && fileInput.files[0];
     if(!file){ msg.textContent = '请先选择 JSON 备份文件'; msg.className = 'msg err'; return; }
     var mode = $('importMode').value;
-    if(mode === 'replace' && !confirm('全量替换将清空当前所有订阅和组合订阅，确认继续？')) return;
-    msg.textContent = '导入中…'; msg.className = 'msg';
-    file.text().then(function(txt){
-      var parsed = JSON.parse(txt);
-      return api('/api/backup', { method: 'POST', body: JSON.stringify({ mode: mode, data: parsed }) });
-    }).then(function(res){
-      SOURCE_NODES = {};
-      SEL = {};
-      loadSources();
-      loadCombos();
-      msg.textContent = '导入成功：' + res.sourcesCount + ' 个订阅，' + res.combosCount + ' 个组合';
-      msg.className = 'msg ok';
-    }).catch(function(e){
-      msg.textContent = (e && e.message) || '导入失败';
-      msg.className = 'msg err';
-    });
+    var doImport = function(){
+      msg.textContent = '导入中…'; msg.className = 'msg';
+      file.text().then(function(txt){
+        var parsed = JSON.parse(txt);
+        return api('/api/backup', { method: 'POST', body: JSON.stringify({ mode: mode, data: parsed }) });
+      }).then(function(res){
+        SOURCE_NODES = {};
+        SEL = {};
+        NEW_LINK_COMBO_ID = null;
+        $('comboNewLinks').innerHTML = '';
+        if(EDITING_SOURCE_ID) resetSourceEdit();
+        if(EDITING_ID) resetComboEdit();
+        loadSources();
+        loadCombos();
+        msg.textContent = '导入成功：' + res.sourcesCount + ' 个订阅，' + res.combosCount + ' 个组合';
+        msg.className = 'msg ok';
+      }).catch(function(e){
+        msg.textContent = (e && e.message) || '导入失败';
+        msg.className = 'msg err';
+      });
+    };
+    if(mode === 'replace'){
+      showConfirm('全量替换将清空当前所有订阅和组合订阅，确认继续？', { danger: true, okText: '确认替换' })
+        .then(function(ok){ if(ok) doImport(); });
+    } else {
+      doImport();
+    }
   });
 
-  function copyText(text, btn){
+  function copyText(text, btn, toastMsg){
     function done(){
       flash(btn, '已复制');
-      showToast('链接已复制到剪贴板', 'ok');
+      showToast(toastMsg || '链接已复制到剪贴板', 'ok');
     }
     if(navigator.clipboard && navigator.clipboard.writeText){
       navigator.clipboard.writeText(text).then(done, function(){ fallbackCopy(text, done); });
@@ -1099,6 +1485,8 @@ export const UI_CLIENT_JS = `(function(){
   }
 
   api('/api/session').then(function(d){
+    LEGACY_KV_BOUND = Boolean(d && d.legacyKvBound);
+    if($('migrateKvSection')) $('migrateKvSection').classList.toggle('hidden', !LEGACY_KV_BOUND);
     if(d && d.needsSetup) showSetup(Boolean(d.requiresSetupToken));
     else if(d && d.authenticated) showApp(d.user);
     else showLogin();

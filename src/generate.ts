@@ -111,6 +111,19 @@ function parseSsPlugin(raw: string): {
       sbOpts: parts.slice(1).join(";"),
     };
   }
+  if (name === "shadow-tls") {
+    const opts: Record<string, unknown> = {};
+    if (kv["host"]) opts.host = kv["host"];
+    if (kv["password"]) opts.password = kv["password"];
+    if (kv["version"]) {
+      const v = parseInt(kv["version"], 10);
+      if (Number.isFinite(v) && v > 0) opts.version = v;
+    }
+    return {
+      clashPlugin: "shadow-tls",
+      clashOpts: opts,
+    };
+  }
   return {};
 }
 
@@ -130,6 +143,42 @@ function parseBandwidthMbps(raw: string): number {
   if (unit === "g") return Math.round(val * 1000);
   if (unit === "k") return Math.max(1, Math.round(val / 1000));
   return Math.round(val);
+}
+
+function formatClashHopInterval(raw: string): number | string {
+  const s = raw.trim().replace(/s$/i, "");
+  return /^\d+$/.test(s) ? parseInt(s, 10) : raw.trim();
+}
+
+function toSingboxServerPorts(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const m = /^(\d{1,5})\s*[-:]\s*(\d{1,5})$/.exec(part);
+      if (m) return `${m[1]}:${m[2]}`;
+      if (/^\d{1,5}$/.test(part)) return `${part}:${part}`;
+      return part;
+    });
+}
+
+function parseHopIntervalSingbox(raw: string): { interval: string; max?: string } {
+  const s = raw.trim();
+  const range = /^(\d+)\s*s?\s*[-–]\s*(\d+)\s*s?$/i.exec(s);
+  if (range) return { interval: `${range[1]}s`, max: `${range[2]}s` };
+  if (/^\d+$/.test(s)) return { interval: `${s}s` };
+  return { interval: s };
+}
+
+function parseExtraJson(raw?: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
@@ -157,12 +206,17 @@ function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
       const pl = parseSsPlugin(node.plugin);
       if (pl.clashPlugin) {
         p.plugin = pl.clashPlugin;
-        if (pl.clashOpts) p["plugin-opts"] = pl.clashOpts;
+        if (pl.clashOpts && Object.keys(pl.clashOpts).length > 0) p["plugin-opts"] = pl.clashOpts;
       }
     }
   } else if (node.type === "hysteria2") {
     p.password = node.password ?? "";
-    if (node.obfs) {
+    if (node.ports) {
+      // 保留 port 以兼容严格要求 port 字段的 Clash 解析器（如 Karing）；Mihomo 会在存在 ports 时忽略 port
+      p.ports = node.ports;
+    }
+    if (node.hopInterval) p["hop-interval"] = formatClashHopInterval(node.hopInterval);
+    if (node.obfs && node.obfs.toLowerCase() !== "none") {
       p.obfs = node.obfs;
       if (node.obfsPassword) p["obfs-password"] = node.obfsPassword;
     }
@@ -178,10 +232,33 @@ function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
     if (node.disableSni) p["disable-sni"] = true;
   } else if (node.type === "anytls") {
     p.password = node.password ?? "";
+  } else if (node.type === "trusttunnel") {
+    if (node.username !== undefined) p.username = node.username;
+    p.password = node.password ?? "";
+    if (node.quic) p.quic = true;
+    if (node.congestionControl) p["congestion-controller"] = node.congestionControl;
+    if (node.bbrProfile) p["bbr-profile"] = node.bbrProfile;
+    if (node.maxConnections) p["max-connections"] = node.maxConnections;
+    if (node.minStreams) p["min-streams"] = node.minStreams;
+    if (node.maxStreams) p["max-streams"] = node.maxStreams;
+  } else if (node.type === "snell") {
+    p.psk = node.psk ?? node.password ?? "";
+    if (node.snellVersion) p.version = node.snellVersion;
+    if (node.reuse !== undefined) p.reuse = node.reuse;
+    if (node.snellVersion && node.snellVersion < 3) delete p.udp;
+    if (node.fingerprint) p["client-fingerprint"] = node.fingerprint;
+    if (node.snellObfsMode) {
+      const obfsOpts: Record<string, unknown> = { mode: node.snellObfsMode };
+      if (node.snellObfsHost) obfsOpts.host = node.snellObfsHost;
+      if (node.snellObfsPassword) obfsOpts.password = node.snellObfsPassword;
+      if (node.snellObfsVersion) obfsOpts.version = node.snellObfsVersion;
+      if (node.snellObfsAlpn?.length) obfsOpts.alpn = node.snellObfsAlpn;
+      p["obfs-opts"] = obfsOpts;
+    }
   }
 
-  // TLS：vmess/vless 用 servername + 显式 tls；其余协议（trojan/hysteria2/tuic/anytls）用 sni，TLS 隐含
-  if (node.tls) {
+  // TLS：vmess/vless 用 servername + 显式 tls；snell 不用 TLS；其余协议用 sni
+  if (node.tls && node.type !== "snell") {
     const sni = node.sni || node.wsHost || node.server;
     if (node.type === "vmess" || node.type === "vless") {
       p.tls = true;
@@ -205,12 +282,16 @@ function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
 
   // 传输层
   const net = node.network || "tcp";
-  if (node.type !== "ss") {
+  if (node.type !== "ss" && node.type !== "snell" && node.type !== "trusttunnel") {
     if (net === "ws" || net === "httpupgrade") {
       p.network = "ws";
       const ws: Record<string, unknown> = { path: node.wsPath || "/" };
       if (node.wsHost) ws.headers = { Host: node.wsHost };
       if (net === "httpupgrade") ws["v2ray-http-upgrade"] = true;
+      if (net === "ws" && node.wsMaxEarlyData) {
+        ws["max-early-data"] = node.wsMaxEarlyData;
+        ws["early-data-header-name"] = node.wsEarlyDataHeaderName || "Sec-WebSocket-Protocol";
+      }
       p["ws-opts"] = ws;
     } else if (net === "grpc") {
       p.network = "grpc";
@@ -221,6 +302,22 @@ function toClashProxy(node: ProxyNode, name: string): Record<string, unknown> {
         host: node.httpHost ? [node.httpHost] : [],
         path: node.httpPath || "/",
       };
+    } else if (net === "xhttp" || net === "splithttp") {
+      p.network = "xhttp";
+      const xhttp: Record<string, unknown> = { path: node.xhttpPath || "/" };
+      if (node.xhttpHost) xhttp.host = node.xhttpHost;
+      if (node.xhttpMode) xhttp.mode = node.xhttpMode;
+      if (node.xhttpHeaders && Object.keys(node.xhttpHeaders).length > 0) {
+        xhttp.headers = node.xhttpHeaders;
+      }
+      if (node.xhttpNoGrpcHeader !== undefined) xhttp["no-grpc-header"] = node.xhttpNoGrpcHeader;
+      const extra = parseExtraJson(node.xhttpExtra);
+      if (extra) {
+        for (const [k, v] of Object.entries(extra)) {
+          if (!(k in xhttp)) xhttp[k] = v;
+        }
+      }
+      p["xhttp-opts"] = xhttp;
     }
   }
 
@@ -238,7 +335,39 @@ export function buildClashProvider(nodes: ProxyNode[]): string {
   return dumpYaml({ proxies });
 }
 
+export type RulesMode = "full" | "lite";
+export type RulesMirror = "jsdelivr" | "ghfast";
+
+export interface ClashOptions {
+  rules?: RulesMode;
+  mirror?: RulesMirror;
+}
+
+export interface SingboxOptions {
+  tun?: boolean;
+  rules?: RulesMode;
+  mirror?: RulesMirror;
+}
+
+const RULES_MIRROR_DOMAINS = ["testingcf.jsdelivr.net", "ghfast.top"];
+
+function clashRuleUrl(mirror: RulesMirror, relPath: string): string {
+  if (mirror === "ghfast") {
+    return `https://ghfast.top/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/${relPath}`;
+  }
+  return `https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/${relPath}`;
+}
+
+function singboxRuleUrl(mirror: RulesMirror, relPath: string): string {
+  if (mirror === "ghfast") {
+    return `https://ghfast.top/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/${relPath}`;
+  }
+  return `https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/${relPath}`;
+}
+
 const CLASH_TEST_URL = "https://www.gstatic.com/generate_204";
+const CLASH_CN_DOH = ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"];
+const CLASH_PROXY_DOH = ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"];
 
 const CLASH_PRIVATE_RULES = [
   "DOMAIN-SUFFIX,local,🎯 全球直连",
@@ -392,49 +521,150 @@ const CLASH_CN_DOMAINS = [
   "quark.cn",
 ];
 
-export function buildClash(nodes: ProxyNode[]): string {
+export function buildClash(nodes: ProxyNode[], opts: ClashOptions = {}): string {
   const { names, proxies } = buildClashProxies(nodes);
-  const rules = [
-    ...CLASH_PRIVATE_RULES,
-    ...CLASH_AI_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🤖 AI服务`),
-    ...CLASH_PROXY_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🚀 节点选择`),
-    ...CLASH_TELEGRAM_CIDRS,
-    ...CLASH_CN_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🎯 全球直连`),
-    "GEOIP,LAN,🎯 全球直连,no-resolve",
-    "GEOIP,CN,🎯 全球直连",
-    "MATCH,🐟 漏网之鱼",
-  ];
+  const rulesMode: RulesMode = opts.rules === "lite" ? "lite" : "full";
+  const mirror: RulesMirror = opts.mirror === "ghfast" ? "ghfast" : "jsdelivr";
 
-  const config = {
+  const rules =
+    rulesMode === "full"
+      ? [
+          ...RULES_MIRROR_DOMAINS.map((d) => `DOMAIN,${d},🎯 全球直连`),
+          "DST-PORT,853,REJECT",
+          "RULE-SET,private_domain,🎯 全球直连",
+          "RULE-SET,private_ip,🎯 全球直连,no-resolve",
+          ...CLASH_PRIVATE_RULES,
+          "RULE-SET,ai_domain,🤖 AI服务",
+          ...CLASH_AI_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🤖 AI服务`),
+          "RULE-SET,geolocation_non_cn,🚀 节点选择",
+          ...CLASH_PROXY_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🚀 节点选择`),
+          ...CLASH_TELEGRAM_CIDRS,
+          "RULE-SET,cn_domain,🎯 全球直连",
+          "RULE-SET,cn_ip,🎯 全球直连,no-resolve",
+          "GEOIP,LAN,🎯 全球直连,no-resolve",
+          "GEOIP,CN,🎯 全球直连,no-resolve",
+          "MATCH,🐟 漏网之鱼",
+        ]
+      : [
+          "DST-PORT,853,REJECT",
+          ...CLASH_PRIVATE_RULES,
+          ...CLASH_AI_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🤖 AI服务`),
+          ...CLASH_PROXY_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🚀 节点选择`),
+          ...CLASH_TELEGRAM_CIDRS,
+          ...CLASH_CN_DOMAINS.map((d) => `DOMAIN-SUFFIX,${d},🎯 全球直连`),
+          "GEOIP,LAN,🎯 全球直连,no-resolve",
+          "GEOIP,CN,🎯 全球直连,no-resolve",
+          "MATCH,🐟 漏网之鱼",
+        ];
+
+  const nameserverPolicy: Record<string, string[]> = {
+    "+.lan,+.local,localhost": ["system"],
+  };
+  if (rulesMode === "full") {
+    nameserverPolicy["RULE-SET:private_domain"] = ["system"];
+    nameserverPolicy[RULES_MIRROR_DOMAINS.join(",")] = CLASH_CN_DOH;
+    nameserverPolicy["RULE-SET:cn_domain"] = CLASH_CN_DOH;
+  } else {
+    nameserverPolicy[CLASH_CN_DOMAINS.map((d) => `+.${d}`).join(",")] = CLASH_CN_DOH;
+  }
+
+  const ruleProviders =
+    rulesMode === "full"
+      ? {
+          private_domain: {
+            type: "http",
+            behavior: "domain",
+            format: "mrs",
+            url: clashRuleUrl(mirror, "geosite/private.mrs"),
+            path: "./ruleset/private_domain.mrs",
+            interval: 86400,
+          },
+          private_ip: {
+            type: "http",
+            behavior: "ipcidr",
+            format: "mrs",
+            url: clashRuleUrl(mirror, "geoip/private.mrs"),
+            path: "./ruleset/private_ip.mrs",
+            interval: 86400,
+          },
+          ai_domain: {
+            type: "http",
+            behavior: "domain",
+            format: "mrs",
+            url: clashRuleUrl(mirror, "geosite/category-ai-!cn.mrs"),
+            path: "./ruleset/ai_domain.mrs",
+            interval: 86400,
+          },
+          geolocation_non_cn: {
+            type: "http",
+            behavior: "domain",
+            format: "mrs",
+            url: clashRuleUrl(mirror, "geosite/geolocation-!cn.mrs"),
+            path: "./ruleset/geolocation_non_cn.mrs",
+            interval: 86400,
+          },
+          cn_domain: {
+            type: "http",
+            behavior: "domain",
+            format: "mrs",
+            url: clashRuleUrl(mirror, "geosite/cn.mrs"),
+            path: "./ruleset/cn_domain.mrs",
+            interval: 86400,
+          },
+          cn_ip: {
+            type: "http",
+            behavior: "ipcidr",
+            format: "mrs",
+            url: clashRuleUrl(mirror, "geoip/cn.mrs"),
+            path: "./ruleset/cn_ip.mrs",
+            interval: 86400,
+          },
+        }
+      : undefined;
+
+  const config: Record<string, unknown> = {
     "mixed-port": 7890,
     "allow-lan": false,
     mode: "rule",
     "log-level": "info",
     ipv6: false,
+    sniffer: {
+      enable: true,
+      "override-destination": true,
+      sniff: {
+        HTTP: { ports: [80, "8080-8880"] },
+        TLS: { ports: [443, 8443] },
+        QUIC: { ports: [443, 8443] },
+      },
+      "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
+    },
     dns: {
       enable: true,
       listen: "127.0.0.1:1053",
+      ipv6: false,
       "enhanced-mode": "fake-ip",
       "fake-ip-range": "198.18.0.1/16",
+      "fake-ip-filter-mode": "blacklist",
       "fake-ip-filter": [
         "*.lan",
         "*.local",
         "localhost.ptlogin2.qq.com",
         "+.stun.*.*",
         "time.*.com",
+        "time.apple.com",
         "ntp.*.com",
+        "+.pool.ntp.org",
         "*.msftconnecttest.com",
         "*.msftncsi.com",
+        "+.push.apple.com",
       ],
+      "respect-rules": true,
       "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-      "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
-      nameserver: ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
-      fallback: ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"],
-      "fallback-filter": {
-        geoip: true,
-        "geoip-code": "CN",
-        ipcidr: ["240.0.0.0/4"],
-      },
+      "proxy-server-nameserver": CLASH_CN_DOH,
+      "direct-nameserver": CLASH_CN_DOH,
+      // 默认仅走代理侧境外 DoH，避免把境外域名双发给国内 DNS 造成泄露
+      nameserver: CLASH_PROXY_DOH,
+      "nameserver-policy": nameserverPolicy,
     },
     proxies,
     "proxy-groups": [
@@ -474,6 +704,7 @@ export function buildClash(nodes: ProxyNode[]): string {
         proxies: ["🚀 节点选择", "♻️ 自动选择", "🎯 全球直连"],
       },
     ],
+    ...(ruleProviders ? { "rule-providers": ruleProviders } : {}),
     rules,
   };
   return dumpYaml(config);
@@ -511,8 +742,17 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
     }
   } else if (node.type === "hysteria2") {
     out.password = node.password ?? "";
-    if (node.obfs) {
-      out.obfs = { type: "salamander", password: node.obfsPassword || "" };
+    if (node.ports) {
+      delete out.server_port;
+      out.server_ports = toSingboxServerPorts(node.ports);
+    }
+    if (node.hopInterval) {
+      // 不输出 hop_interval_max（仅 sing-box 1.14+ 支持），避免 1.12/1.13 及 Karing 报 unknown field
+      const hop = parseHopIntervalSingbox(node.hopInterval);
+      out.hop_interval = hop.interval;
+    }
+    if (node.obfs && node.obfs.trim().toLowerCase() === "salamander" && node.obfsPassword) {
+      out.obfs = { type: "salamander", password: node.obfsPassword };
     }
     if (node.up) {
       const mbps = parseBandwidthMbps(node.up);
@@ -533,41 +773,69 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
     out.idle_session_check_interval = "30s";
     out.idle_session_timeout = "30s";
     out.min_idle_session = 5;
+  } else if (node.type === "trusttunnel") {
+    if (node.username !== undefined) out.username = node.username;
+    out.password = node.password ?? "";
+  } else if (node.type === "snell") {
+    // sing-box 原生支持 Snell v4 / v6（v5 按 v4 映射）
+    const version = node.snellVersion === 6 ? 6 : 4;
+    out.version = version;
+    out.psk = node.psk ?? node.password ?? "";
+    if (node.reuse !== undefined) out.reuse = node.reuse;
+    if (version === 6) {
+      if (node.snellMode) out.mode = node.snellMode;
+    } else if (node.snellObfsMode === "http") {
+      out.obfs_mode = "http";
+      if (node.snellObfsHost) out.obfs_host = node.snellObfsHost;
+    }
   }
 
   // TLS
   const needTls =
-    Boolean(node.tls) ||
-    node.type === "trojan" ||
-    node.type === "hysteria2" ||
-    node.type === "tuic" ||
-    node.type === "anytls";
+    node.type !== "snell" &&
+    (Boolean(node.tls) ||
+      node.type === "trojan" ||
+      node.type === "hysteria2" ||
+      node.type === "tuic" ||
+      node.type === "anytls" ||
+      node.type === "trusttunnel");
   if (needTls) {
     const tls: Record<string, unknown> = { enabled: true };
     const sni = node.sni || node.wsHost || node.server;
     if (sni) tls.server_name = sni;
+    if (node.disableSni) tls.disable_sni = true;
     if (node.allowInsecure) tls.insecure = true;
     if (node.alpn?.length) tls.alpn = node.alpn;
-    if (node.certPin) tls.certificate_public_key_sha256 = [node.certPin];
-    if (node.fingerprint) tls.utls = { enabled: true, fingerprint: node.fingerprint };
+    // sing-box certificate_public_key_sha256 仅接受 Base64 编码的 32 字节公钥哈希，
+    // 跳过 hy2 pinSHA256 / Clash fingerprint 常见的 Hex 证书指纹，避免解码报错。
+    if (node.certPin && /^[A-Za-z0-9+/]{43}=$/.test(node.certPin.trim())) {
+      tls.certificate_public_key_sha256 = [node.certPin.trim()];
+    }
+    // QUIC 协议（hysteria2 / tuic）不支持 uTLS，避免 Karing / sing-box 报 Unsupported usage for uTLS
+    const allowUtls = node.type !== "hysteria2" && node.type !== "tuic";
+    if (allowUtls && node.fingerprint) tls.utls = { enabled: true, fingerprint: node.fingerprint };
     if (node.realityPublicKey) {
       tls.reality = {
         enabled: true,
         public_key: node.realityPublicKey,
         ...(node.realityShortId ? { short_id: node.realityShortId } : {}),
       };
-      if (!tls.utls) tls.utls = { enabled: true, fingerprint: node.fingerprint || "chrome" };
+      if (allowUtls && !tls.utls) tls.utls = { enabled: true, fingerprint: node.fingerprint || "chrome" };
     }
     out.tls = tls;
   }
 
   // 传输层
   const net = node.network || "tcp";
-  if (node.type !== "ss") {
+  if (node.type !== "ss" && node.type !== "snell" && node.type !== "trusttunnel") {
     if (net === "ws") {
       const tr: Record<string, unknown> = { type: "ws" };
       if (node.wsPath) tr.path = node.wsPath;
       if (node.wsHost) tr.headers = { Host: node.wsHost };
+      if (node.wsMaxEarlyData) {
+        tr.max_early_data = node.wsMaxEarlyData;
+        tr.early_data_header_name = node.wsEarlyDataHeaderName || "Sec-WebSocket-Protocol";
+      }
       out.transport = tr;
     } else if (net === "httpupgrade") {
       const tr: Record<string, unknown> = { type: "httpupgrade", path: node.wsPath || "/" };
@@ -579,6 +847,11 @@ function toSingboxOutbound(node: ProxyNode, tag: string): Record<string, unknown
       const tr: Record<string, unknown> = { type: "http" };
       if (node.httpHost) tr.host = [node.httpHost];
       if (node.httpPath) tr.path = node.httpPath;
+      out.transport = tr;
+    } else if (net === "xhttp" || net === "splithttp") {
+      const tr: Record<string, unknown> = { type: "xhttp", path: node.xhttpPath || "/" };
+      if (node.xhttpHost) tr.host = node.xhttpHost;
+      if (node.xhttpMode) tr.mode = node.xhttpMode;
       out.transport = tr;
     }
   }
@@ -599,7 +872,11 @@ const SB_TELEGRAM_CIDRS = [
   "2001:b28:f23f::/48",
 ];
 
-export function buildSingbox(nodes: ProxyNode[], opts: { tun?: boolean } = {}): string {
+export function buildSingbox(nodes: ProxyNode[], opts: SingboxOptions = {}): string {
+  const rulesMode: RulesMode = opts.rules === "lite" ? "lite" : "full";
+  const mirror: RulesMirror = opts.mirror === "ghfast" ? "ghfast" : "jsdelivr";
+  const useTun = opts.tun !== false;
+
   const names = uniqueNames(nodes);
   const outbounds = nodes.map((n, i) => toSingboxOutbound(n, names[i]));
   outbounds.push({
@@ -625,7 +902,7 @@ export function buildSingbox(nodes: ProxyNode[], opts: { tun?: boolean } = {}): 
   outbounds.push({ type: "direct", tag: "direct" });
 
   const inbounds: Record<string, unknown>[] = [];
-  if (opts.tun !== false) {
+  if (useTun) {
     inbounds.push({
       type: "tun",
       tag: "tun-in",
@@ -642,34 +919,124 @@ export function buildSingbox(nodes: ProxyNode[], opts: { tun?: boolean } = {}): 
     listen_port: 2080,
   });
 
+  const dnsServers: Record<string, unknown>[] = [
+    { tag: "dns_local", type: "local" },
+    { tag: "dns_direct", type: "https", server: "223.5.5.5", path: "/dns-query" },
+    { tag: "dns_proxy", type: "https", server: "1.1.1.1", path: "/dns-query", detour: "proxy" },
+  ];
+  if (useTun) {
+    dnsServers.push({ tag: "dns_fakeip", type: "fakeip", inet4_range: "198.18.0.0/15" });
+  }
+
+  const dnsRules: Record<string, unknown>[] = [
+    { domain_suffix: SB_LOCAL_DOMAINS, server: "dns_local" },
+  ];
+  if (rulesMode === "full") {
+    dnsRules.push({ domain: RULES_MIRROR_DOMAINS, server: "dns_direct" });
+    dnsRules.push({ rule_set: "geosite-private", server: "dns_local" });
+    dnsRules.push({ rule_set: "geosite-cn", server: "dns_direct" });
+  } else {
+    dnsRules.push({ domain_suffix: CLASH_CN_DOMAINS, server: "dns_direct" });
+  }
+  if (useTun) {
+    dnsRules.push({ query_type: ["A"], server: "dns_fakeip", disable_cache: true });
+  }
+
+  const routeRules: Record<string, unknown>[] = [
+    { action: "sniff" },
+    { protocol: "dns", action: "hijack-dns" },
+    { port: 53, action: "hijack-dns" },
+    { port: 853, action: "reject" },
+  ];
+  if (rulesMode === "full") {
+    routeRules.push({ domain: RULES_MIRROR_DOMAINS, outbound: "direct" });
+  }
+  routeRules.push({ ip_is_private: true, outbound: "direct" });
+  routeRules.push({ domain_suffix: SB_LOCAL_DOMAINS, outbound: "direct" });
+  if (rulesMode === "full") {
+    routeRules.push({ rule_set: ["geosite-private", "geoip-private"], outbound: "direct" });
+    routeRules.push({ rule_set: "geosite-ai", outbound: "ai" });
+    routeRules.push({ domain_suffix: CLASH_AI_DOMAINS, outbound: "ai" });
+    routeRules.push({ rule_set: "geosite-geolocation-!cn", outbound: "proxy" });
+    routeRules.push({ domain_suffix: CLASH_PROXY_DOMAINS, outbound: "proxy" });
+    routeRules.push({ ip_cidr: SB_TELEGRAM_CIDRS, outbound: "proxy" });
+    routeRules.push({ rule_set: ["geosite-cn", "geoip-cn"], outbound: "direct" });
+  } else {
+    routeRules.push({ domain_suffix: CLASH_AI_DOMAINS, outbound: "ai" });
+    routeRules.push({ domain_suffix: CLASH_PROXY_DOMAINS, outbound: "proxy" });
+    routeRules.push({ ip_cidr: SB_TELEGRAM_CIDRS, outbound: "proxy" });
+    routeRules.push({ domain_suffix: CLASH_CN_DOMAINS, outbound: "direct" });
+  }
+
+  const ruleSet =
+    rulesMode === "full"
+      ? [
+          {
+            tag: "geosite-private",
+            type: "remote",
+            format: "binary",
+            url: singboxRuleUrl(mirror, "geosite/private.srs"),
+            download_detour: "direct",
+            update_interval: "1d",
+          },
+          {
+            tag: "geoip-private",
+            type: "remote",
+            format: "binary",
+            url: singboxRuleUrl(mirror, "geoip/private.srs"),
+            download_detour: "direct",
+            update_interval: "1d",
+          },
+          {
+            tag: "geosite-ai",
+            type: "remote",
+            format: "binary",
+            url: singboxRuleUrl(mirror, "geosite/category-ai-!cn.srs"),
+            download_detour: "direct",
+            update_interval: "1d",
+          },
+          {
+            tag: "geosite-geolocation-!cn",
+            type: "remote",
+            format: "binary",
+            url: singboxRuleUrl(mirror, "geosite/geolocation-!cn.srs"),
+            download_detour: "direct",
+            update_interval: "1d",
+          },
+          {
+            tag: "geosite-cn",
+            type: "remote",
+            format: "binary",
+            url: singboxRuleUrl(mirror, "geosite/cn.srs"),
+            download_detour: "direct",
+            update_interval: "1d",
+          },
+          {
+            tag: "geoip-cn",
+            type: "remote",
+            format: "binary",
+            url: singboxRuleUrl(mirror, "geoip/cn.srs"),
+            download_detour: "direct",
+            update_interval: "1d",
+          },
+        ]
+      : undefined;
+
   const config = {
     log: { level: "info", timestamp: true },
     dns: {
-      servers: [
-        { tag: "dns_local", type: "local" },
-        { tag: "dns_direct", type: "https", server: "223.5.5.5", path: "/dns-query" },
-        { tag: "dns_proxy", type: "https", server: "1.1.1.1", path: "/dns-query", detour: "proxy" },
-      ],
-      rules: [
-        { domain_suffix: [...SB_LOCAL_DOMAINS, ...CLASH_CN_DOMAINS], server: "dns_direct" },
-      ],
+      servers: dnsServers,
+      rules: dnsRules,
       final: "dns_proxy",
-      strategy: "prefer_ipv4",
+      strategy: "ipv4_only",
       independent_cache: true,
     },
     inbounds,
     outbounds,
     route: {
-      rules: [
-        { action: "sniff" },
-        { protocol: "dns", action: "hijack-dns" },
-        { ip_is_private: true, outbound: "direct" },
-        { domain_suffix: CLASH_AI_DOMAINS, outbound: "ai" },
-        { domain_suffix: CLASH_PROXY_DOMAINS, outbound: "proxy" },
-        { ip_cidr: SB_TELEGRAM_CIDRS, outbound: "proxy" },
-        { domain_suffix: [...SB_LOCAL_DOMAINS, ...CLASH_CN_DOMAINS], outbound: "direct" },
-      ],
-      default_domain_resolver: "dns_local",
+      rules: routeRules,
+      ...(ruleSet ? { rule_set: ruleSet } : {}),
+      default_domain_resolver: "dns_direct",
       final: "proxy",
       auto_detect_interface: true,
     },

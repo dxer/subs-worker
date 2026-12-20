@@ -11,8 +11,11 @@ export const UI_HTML = `<!doctype html>
 
 <div id="login" class="auth hidden">
   <form id="loginForm" class="auth-card" autocomplete="on">
+    <div class="brand-mark auth-logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+    </div>
     <h1>订阅管理</h1>
-    <p class="auth-sub">请登录后管理你的订阅</p>
+    <p class="auth-sub">登录以管理订阅源与组合链接</p>
     <label class="field"><span>用户名</span>
       <input id="username" class="input" value="admin" autocomplete="username">
     </label>
@@ -26,8 +29,11 @@ export const UI_HTML = `<!doctype html>
 
 <div id="setup" class="auth hidden">
   <form id="setupForm" class="auth-card" autocomplete="on">
-    <h1>初始化</h1>
-    <p class="auth-sub">首次使用，请设置用户名和密码</p>
+    <div class="brand-mark auth-logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+    </div>
+    <h1>首次初始化</h1>
+    <p class="auth-sub">设置管理员用户名与密码（加密保存于 D1）</p>
     <label id="setupTokenField" class="field hidden"><span>初始化口令（SETUP_TOKEN）</span>
       <input id="setupToken" type="password" class="input" autocomplete="off">
     </label>
@@ -46,27 +52,78 @@ export const UI_HTML = `<!doctype html>
 </div>
 
 <div id="app" class="hidden">
-  <header>
-    <h1>订阅管理 <span>Cloudflare Workers</span></h1>
-    <span id="who" class="who"></span>
-    <button id="backupBtn" class="sm">备份/恢复</button>
-    <button id="passBtn" class="sm">改密</button>
-    <button id="logoutBtn" class="sm">退出登录</button>
-  </header>
-  <nav class="nav">
-    <button id="navSubs" class="active">订阅管理</button>
-    <button id="navCombos">组合订阅</button>
-  </nav>
+  <div class="topbar-wrap">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+        </span>
+        <div>
+          <h1>订阅管理</h1>
+          <span class="brand-sub">Cloudflare Workers · D1</span>
+        </div>
+      </div>
+      <nav class="nav" aria-label="主导航">
+        <button id="navSubs" type="button" class="active">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+          <span>订阅管理</span>
+        </button>
+        <button id="navCombos" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7"/><path d="M17.5 14v7"/></svg>
+          <span>组合订阅</span>
+        </button>
+      </nav>
+      <div class="topbar-actions">
+        <span id="who" class="who"></span>
+        <button id="backupBtn" type="button" class="sm btn-icon" title="备份与恢复">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>备份</span>
+        </button>
+        <button id="passBtn" type="button" class="sm btn-icon" title="修改账号密码">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>改密</span>
+        </button>
+        <button id="logoutBtn" type="button" class="sm btn-icon" title="退出登录">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span>退出</span>
+        </button>
+      </div>
+    </header>
+  </div>
+
   <main>
-    <div id="tabSubs">
-      <section class="card">
+    <section class="stats-grid" aria-label="概览统计">
+      <div class="stat-card">
+        <span class="stat-label">订阅源</span>
+        <strong id="statSources" class="stat-value">0</strong>
+        <span id="statSourcesSub" class="stat-sub">本地 0 · 在线 0</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">缓存节点</span>
+        <strong id="statNodes" class="stat-value">0</strong>
+        <span class="stat-sub">全部订阅合计</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">组合订阅</span>
+        <strong id="statCombos" class="stat-value">0</strong>
+        <span id="statCombosSub" class="stat-sub">已启用 0</span>
+      </div>
+      <button id="statIssuesCard" type="button" class="stat-card stat-card-btn">
+        <span class="stat-label">异常提醒</span>
+        <strong id="statIssues" class="stat-value">0</strong>
+        <span id="statIssuesSub" class="stat-sub">运行正常</span>
+      </button>
+    </section>
+
+    <div id="tabSubs" class="tab-panel">
+      <section id="srcFormCard" class="card">
         <h2 id="srcFormTitle">新建订阅</h2>
         <input id="srcName" class="input" placeholder="订阅名称">
         <div class="toggle-type">
           <button id="typeLocal" class="tab active">本地订阅</button>
           <button id="typeOnline" class="tab">在线订阅</button>
         </div>
-        <textarea id="srcText" class="textarea" placeholder="粘贴节点：vmess:// vless:// trojan:// ss:// hysteria2:// tuic:// anytls://、base64 或 Clash YAML"></textarea>
+        <textarea id="srcText" class="textarea" placeholder="粘贴节点：vmess:// vless:// trojan:// ss:// hysteria2:// tuic:// anytls:// trusttunnel:// tt:// snell://、base64 或 Clash YAML"></textarea>
         <input id="srcUrl" class="input hidden" placeholder="https://example.com/sub">
         <div class="row">
           <button id="srcCreate" class="primary">创建订阅</button>
@@ -81,12 +138,20 @@ export const UI_HTML = `<!doctype html>
           <h2>订阅列表 <span id="srcCount" class="badge">0</span></h2>
           <button id="refreshAllBtn" class="sm">全部刷新在线订阅</button>
         </div>
+        <div class="sub-filter">
+          <input id="srcSearch" class="input" placeholder="搜索订阅名称或链接…">
+          <select id="srcTypeFilter" class="select-sm">
+            <option value="all">全部类型</option>
+            <option value="local">仅本地</option>
+            <option value="online">仅在线</option>
+          </select>
+        </div>
         <div id="srcList" class="subs"></div>
       </section>
     </div>
 
-    <div id="tabCombos" class="hidden">
-      <section class="card">
+    <div id="tabCombos" class="tab-panel hidden">
+      <section id="comboFormCard" class="card">
         <h2 id="comboFormTitle">新建组合订阅</h2>
         <input id="comboName" class="input" placeholder="组合订阅名称">
         <p class="picker-hint">从下方订阅中手动勾选节点（可跨多个订阅）：</p>
@@ -109,6 +174,7 @@ export const UI_HTML = `<!doctype html>
         </div>
         <div class="row">
           <button id="comboCreate" class="primary">生成组合订阅</button>
+          <button id="comboPreviewBtn" type="button">预览最终节点</button>
           <button id="comboCancel" class="hidden">取消编辑</button>
           <label class="check-inline">
             <input id="comboDedupe" type="checkbox">
@@ -117,6 +183,7 @@ export const UI_HTML = `<!doctype html>
           <span id="comboSelCount" class="sel-count">已选 0</span>
           <span id="comboMsg" class="msg"></span>
         </div>
+        <div id="comboPreviewBox" class="preview-box hidden"></div>
         <div id="comboNewLinks" class="links"></div>
       </section>
       <section class="card">
@@ -181,8 +248,8 @@ export const UI_HTML = `<!doctype html>
         <span id="backupMsg" class="msg"></span>
       </div>
     </div>
-    <div class="section-sep">
-      <p class="muted">旧版 KV 数据迁移：如已绑定旧 KV（LEGACY_KV），可把旧订阅源、组合订阅与遗留链接一次性迁入当前数据库（可重复执行）。</p>
+    <div id="migrateKvSection" class="section-sep hidden">
+      <p class="muted">旧版 KV 数据迁移：已检测到 LEGACY_KV 绑定，可把旧订阅源、组合订阅与遗留链接一次性迁入当前数据库（可重复执行）。</p>
       <div class="row">
         <button id="migrateKvBtn" type="button">从旧 KV 迁移</button>
       </div>
@@ -201,6 +268,20 @@ export const UI_HTML = `<!doctype html>
       <img id="qrImg" class="qr-img" alt="订阅二维码">
       <input id="qrUrl" class="link-input" readonly>
       <button type="button" id="qrCopy" class="primary">复制此链接</button>
+    </div>
+  </div>
+</div>
+
+<!-- 通用确认弹窗 -->
+<div id="confirmModal" class="modal-mask hidden">
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3 id="confirmTitle">请确认</h3>
+    </div>
+    <p id="confirmText" class="confirm-text"></p>
+    <div class="confirm-actions">
+      <button type="button" id="confirmCancelBtn">取消</button>
+      <button type="button" id="confirmOkBtn" class="primary">确定</button>
     </div>
   </div>
 </div>

@@ -101,8 +101,16 @@ test("parseContent and generators support all 7 protocols cleanly", () => {
   // Mihomo 全部 7 种协议均支持 udp: true
   const udpMatches = clash.match(/udp: true/g) || [];
   assert.equal(udpMatches.length, 7);
+  assert.match(clash, /\nsniffer:\n/);
   assert.match(clash, /\ndns:\n/);
+  assert.match(clash, /respect-rules: true/);
   assert.match(clash, /proxy-server-nameserver:/);
+  assert.match(clash, /direct-nameserver:/);
+  assert.match(clash, /nameserver-policy:/);
+  assert.ok(!clash.includes("\n  fallback:\n"));
+  assert.match(clash, /rule-providers:/);
+  assert.match(clash, /testingcf\.jsdelivr\.net\/gh\/MetaCubeX\/meta-rules-dat@meta\/geo\/geosite\/cn\.mrs/);
+  assert.match(clash, /DST-PORT,853,REJECT/);
   assert.match(clash, /🚀 节点选择/);
   assert.match(clash, /♻️ 自动选择/);
   assert.match(clash, /🤖 AI服务/);
@@ -110,9 +118,17 @@ test("parseContent and generators support all 7 protocols cleanly", () => {
   assert.match(clash, /🐟 漏网之鱼/);
   assert.match(clash, /IP-CIDR,192\.168\.0\.0\/16,🎯 全球直连,no-resolve/);
   assert.match(clash, /DOMAIN-SUFFIX,openai\.com,🤖 AI服务/);
-  assert.match(clash, /DOMAIN-SUFFIX,cn,🎯 全球直连/);
-  assert.match(clash, /GEOIP,CN,🎯 全球直连/);
+  assert.match(clash, /RULE-SET,cn_domain,🎯 全球直连/);
+  assert.match(clash, /GEOIP,CN,🎯 全球直连,no-resolve/);
   assert.match(clash, /MATCH,🐟 漏网之鱼/);
+
+  const clashLite = buildClash(nodes, { rules: "lite" });
+  assert.ok(!clashLite.includes("rule-providers:"));
+  assert.match(clashLite, /DOMAIN-SUFFIX,cn,🎯 全球直连/);
+  assert.match(clashLite, /GEOIP,CN,🎯 全球直连,no-resolve/);
+
+  const clashGhfast = buildClash(nodes, { mirror: "ghfast" });
+  assert.match(clashGhfast, /ghfast\.top\/https:\/\/raw\.githubusercontent\.com\/MetaCubeX\/meta-rules-dat\/meta\/geo\/geosite\/cn\.mrs/);
 
   const provider = buildClashProvider(nodes);
   assert.ok(provider.startsWith("proxies:\n"));
@@ -128,17 +144,34 @@ test("parseContent and generators support all 7 protocols cleanly", () => {
   assert.equal(sb.outbounds[6].idle_session_check_interval, "30s");
   assert.equal(sb.dns.servers[0].type, "local");
   assert.equal(sb.dns.servers[2].type, "https");
-  assert.equal(sb.route.default_domain_resolver, "dns_local");
+  assert.equal(sb.dns.servers[3].type, "fakeip");
+  assert.equal(sb.dns.strategy, "ipv4_only");
+  assert.equal(sb.dns.final, "dns_proxy");
+  // 内网域名必须走 dns_local，而不是 223.5.5.5
+  assert.equal(sb.dns.rules[0].server, "dns_local");
+  assert.deepEqual(sb.dns.rules[0].domain_suffix, ["local", "lan", "localhost"]);
+  assert.equal(sb.route.default_domain_resolver, "dns_direct");
   assert.equal(sb.route.rules[0].action, "sniff");
   assert.equal(sb.route.rules[1].action, "hijack-dns");
-  assert.equal(sb.route.rules[2].ip_is_private, true);
+  assert.equal(sb.route.rules[2].port, 53);
+  assert.equal(sb.route.rules[3].port, 853);
+  assert.equal(sb.route.rules[3].action, "reject");
+  assert.ok(sb.route.rules.some((r: any) => r.ip_is_private === true));
+  assert.equal(sb.route.rule_set.length, 6);
+  assert.ok(sb.route.rule_set.every((rs: any) => rs.download_detour === "direct"));
+  assert.ok(sb.route.rule_set.some((rs: any) => rs.url.includes("testingcf.jsdelivr.net")));
   assert.equal(sb.inbounds.length, 2);
   assert.equal(sb.inbounds[0].type, "tun");
   assert.deepEqual(sb.inbounds[0].address, ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]);
 
-  const sbNoTun = JSON.parse(buildSingbox(nodes, { tun: false }));
+  const sbNoTun = JSON.parse(buildSingbox(nodes, { tun: false, rules: "lite" }));
   assert.equal(sbNoTun.inbounds.length, 1);
   assert.equal(sbNoTun.inbounds[0].type, "mixed");
+  assert.equal(sbNoTun.route.rule_set, undefined);
+  assert.ok(!sbNoTun.dns.servers.some((s: any) => s.type === "fakeip"));
+
+  const sbGhfast = JSON.parse(buildSingbox(nodes, { mirror: "ghfast" }));
+  assert.ok(sbGhfast.route.rule_set.every((rs: any) => rs.url.startsWith("https://ghfast.top/")));
 
   // 验证 httpupgrade 与 hy2 带宽单位归一化
   const extra = parseContent(
@@ -599,6 +632,7 @@ test("D1 atomic setup: concurrent initialization lets only one user win", async 
   const session = await req(env, "/api/session");
   const sessionJson = (await session.json()) as any;
   assert.equal(sessionJson.needsSetup, false);
+  assert.equal(sessionJson.legacyKvBound, false);
   assert.equal(sessionJson.user, null);
 
   const loginLoser = await req(env, "/api/login", {
@@ -723,8 +757,12 @@ test("Legacy KV migration endpoint imports sources, combos and sub links idempot
   assert.equal(combos.length, 1);
   assert.equal(combos[0].id, "c1");
   assert.equal(combos[0].nodeCount, 2);
+  assert.match(combos[0].links.singboxNoTun, /target=singbox&tun=0$/);
   assert.equal((await req(env, "/sub/c1?target=clash-provider")).status, 200);
   assert.equal((await req(env, "/sub/legacy1?target=base64")).status, 200);
+
+  const migSession = (await (await req(env, "/api/session", { token })).json()) as any;
+  assert.equal(migSession.legacyKvBound, true);
 
   // 重复迁移幂等，不产生重复记录 / 冲突
   const again = await req(env, "/api/migrate-kv", { method: "POST", token });
@@ -770,4 +808,282 @@ test("Login rate limit is consumed atomically and cleared on successful login", 
     assert.equal((await attempt("wrong-password")).status, 401);
   }
   assert.equal((await attempt("password123")).status, 429);
+});
+
+function encodeTlsVarint(n: number): number[] {
+  if (n < 64) return [n];
+  if (n < 16384) return [0x40 | ((n >> 8) & 0x3f), n & 0xff];
+  throw new Error("test varint too large");
+}
+
+function encodeTlv(tag: number, value: Uint8Array): number[] {
+  return [...encodeTlsVarint(tag), ...encodeTlsVarint(value.length), ...value];
+}
+
+function encodeBytesBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+test("TrustTunnel (URI + tt:// TLV deep link) and Snell (v4/v6) parse and generate cleanly", async () => {
+  const enc = new TextEncoder();
+  const fakeCert = new Uint8Array(80).fill(0x30); // >64 bytes to exercise 2-byte TLS varint
+  const tlv = new Uint8Array([
+    ...encodeTlv(0x01, enc.encode("tt-tlv.example.com")),
+    ...encodeTlv(0x02, enc.encode("203.0.113.10:8443")),
+    ...encodeTlv(0x03, enc.encode("sni.example.com")),
+    ...encodeTlv(0x04, new Uint8Array([0x01])),
+    ...encodeTlv(0x05, enc.encode("tlvuser")),
+    ...encodeTlv(0x06, enc.encode("tlvpass")),
+    ...encodeTlv(0x07, new Uint8Array([0x01])),
+    ...encodeTlv(0x08, fakeCert),
+    ...encodeTlv(0x09, new Uint8Array([0x02])), // http3 -> quic
+    ...encodeTlv(0x0c, enc.encode("TT-TLV-Node")),
+  ]);
+  const deepLink = `tt://?${encodeBytesBase64Url(tlv)}`;
+
+  const raw = [
+    "trusttunnel://alice:s3cr3t@tt.example.com:443?sni=cdn.example.com&alpn=h2,h3&fp=chrome&quic=1&congestion_control=bbr&bbr_profile=aggressive&max_connections=4&min_streams=2&max_streams=8&insecure=1#TT-URI",
+    deepLink,
+    "snell://psk-v4-secret@snell4.example.com:8443?version=4&reuse=1&obfs=http&obfs-host=bing.com#Snell-v4",
+    "snell://psk-v6-secret-1234@snell6.example.com:9443?version=6&mode=default#Snell-v6",
+  ].join("\n");
+
+  const { nodes, errors } = parseContent(raw);
+  assert.equal(errors.length, 0);
+  assert.equal(nodes.length, 4);
+  assert.deepEqual(
+    nodes.map((n) => n.type),
+    ["trusttunnel", "trusttunnel", "snell", "snell"]
+  );
+
+  // Check TLV deep link fields
+  const tlvNode = nodes[1];
+  assert.equal(tlvNode.server, "tt-tlv.example.com");
+  assert.equal(tlvNode.port, 8443);
+  assert.equal(tlvNode.sni, "sni.example.com");
+  assert.equal(tlvNode.username, "tlvuser");
+  assert.equal(tlvNode.password, "tlvpass");
+  assert.equal(tlvNode.allowInsecure, true);
+  assert.equal(tlvNode.quic, true);
+  assert.equal(tlvNode.name, "TT-TLV-Node");
+
+  // Clash output
+  const clash = buildClash(nodes);
+  assert.match(clash, /type: "trusttunnel"/);
+  assert.match(clash, /username: "alice"/);
+  assert.match(clash, /bbr-profile: "aggressive"/);
+  assert.match(clash, /max-connections: 4/);
+  assert.match(clash, /quic: true/);
+  assert.match(clash, /type: "snell"/);
+  assert.match(clash, /psk: "psk-v4-secret"/);
+  assert.match(clash, /version: 4/);
+  assert.match(clash, /reuse: true/);
+  assert.match(clash, /mode: "http"/);
+  assert.match(clash, /host: "bing\.com"/);
+
+  // sing-box output
+  const sb = JSON.parse(buildSingbox(nodes));
+  const ttOut = sb.outbounds.find((o: any) => o.tag === "TT-URI");
+  assert.equal(ttOut.type, "trusttunnel");
+  assert.equal(ttOut.username, "alice");
+  assert.equal(ttOut.password, "s3cr3t");
+  assert.equal(ttOut.tls.enabled, true);
+  assert.equal(ttOut.tls.insecure, true);
+
+  const sn4 = sb.outbounds.find((o: any) => o.tag === "Snell-v4");
+  assert.equal(sn4.type, "snell");
+  assert.equal(sn4.version, 4);
+  assert.equal(sn4.psk, "psk-v4-secret");
+  assert.equal(sn4.reuse, true);
+  assert.equal(sn4.obfs_mode, "http");
+  assert.equal(sn4.obfs_host, "bing.com");
+  assert.equal(sn4.tls, undefined);
+
+  const sn6 = sb.outbounds.find((o: any) => o.tag === "Snell-v6");
+  assert.equal(sn6.type, "snell");
+  assert.equal(sn6.version, 6);
+  assert.equal(sn6.mode, "default");
+
+  // Clash YAML round-trip for TrustTunnel & Snell
+  const clashYaml = `proxies:
+  - name: TT-YAML
+    type: trusttunnel
+    server: tt-y.example.com
+    port: 443
+    username: bob
+    password: pw
+    sni: tt-y.example.com
+    quic: true
+  - name: Snell-YAML
+    type: snell
+    server: sn-y.example.com
+    port: 6160
+    psk: mypsk
+    version: 4
+    reuse: true
+    obfs-opts:
+      mode: shadow-tls
+      host: cloudflare.com
+      password: stpw
+      version: 3
+`;
+  const parsedYaml = parseContent(clashYaml);
+  assert.equal(parsedYaml.errors.length, 0);
+  assert.equal(parsedYaml.nodes.length, 2);
+  assert.equal(parsedYaml.nodes[0].type, "trusttunnel");
+  assert.equal(parsedYaml.nodes[0].quic, true);
+  assert.equal(parsedYaml.nodes[1].type, "snell");
+  assert.equal(parsedYaml.nodes[1].snellObfsMode, "shadow-tls");
+  assert.equal(parsedYaml.nodes[1].snellObfsVersion, 3);
+  const reClash = buildClash(parsedYaml.nodes);
+  assert.match(reClash, /mode: "shadow-tls"/);
+  assert.match(reClash, /password: "stpw"/);
+
+  // Dynamic rules allow filtering trusttunnel & snell via API
+  const env = makeEnv();
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  const token = ((await setupRes.json()) as any).token as string;
+  const srcRes = await req(env, "/api/sources", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ name: "Mix", type: "local", text: raw }),
+  });
+  assert.equal(srcRes.status, 200);
+  const comboRes = await req(env, "/api/combos", {
+    method: "POST",
+    token,
+    body: JSON.stringify({
+      name: "TT+Snell",
+      items: [],
+      rules: [{ sourceId: "*", types: ["trusttunnel", "snell"] }],
+    }),
+  });
+  assert.equal(comboRes.status, 200);
+  assert.equal(((await comboRes.json()) as any).nodeCount, 4);
+});
+
+test("xhttp, Hysteria2 port hopping, WS early data, SS shadow-tls, and TUIC disable_sni work", () => {
+  const extraJson = encodeURIComponent(JSON.stringify({ "x-padding-bytes": "100-500" }));
+  const raw = [
+    `vless://11111111-1111-1111-1111-111111111111@xh.example.com:443?security=tls&type=xhttp&path=/xh&host=cdn.example.com&mode=packet-up&extra=${extraJson}#VLESS-XHTTP`,
+    "vless://22222222-2222-2222-2222-222222222222@ws.example.com:443?security=tls&type=ws&host=ws.example.com&path=%2Fws%3Fed%3D2048#VLESS-WS-ED",
+    "hy2://hy2pw@hy2a.example.com:20000-50000/?sni=hy2a.example.com&hop-interval=15-30#Hy2-AuthHop",
+    "hy2://hy2pw@hy2b.example.com:443/?sni=hy2b.example.com&mport=30000-40000,443&hop-interval=30#Hy2-Mport",
+    `ss://${b64encode("aes-256-gcm:sspw")}@ss.example.com:443?plugin=${encodeURIComponent("shadow-tls;host=cloudflare.com;password=stpw;version=3")}#SS-ShadowTLS`,
+    "tuic://33333333-3333-3333-3333-333333333333:tpw@tuic.example.com:443?sni=tuic.example.com&disable_sni=1#TUIC-NoSNI",
+  ].join("\n");
+
+  const { nodes, errors } = parseContent(raw);
+  assert.equal(errors.length, 0);
+  assert.equal(nodes.length, 6);
+
+  // Clash output
+  const clash = buildClash(nodes);
+  assert.match(clash, /network: "xhttp"/);
+  assert.match(clash, /xhttp-opts:/);
+  assert.match(clash, /mode: "packet-up"/);
+  assert.match(clash, /x-padding-bytes: "100-500"/);
+  assert.match(clash, /path: "\/ws"/);
+  assert.match(clash, /max-early-data: 2048/);
+  assert.match(clash, /early-data-header-name: "Sec-WebSocket-Protocol"/);
+  assert.match(clash, /ports: "20000-50000"/);
+  assert.match(clash, /hop-interval: "15-30"/);
+  assert.match(clash, /ports: "30000-40000,443"/);
+  assert.match(clash, /hop-interval: 30/);
+  assert.match(clash, /plugin: "shadow-tls"/);
+  assert.match(clash, /version: 3/);
+
+  // sing-box output
+  const sb = JSON.parse(buildSingbox(nodes));
+  const xh = sb.outbounds.find((o: any) => o.tag === "VLESS-XHTTP");
+  assert.equal(xh.transport.type, "xhttp");
+  assert.equal(xh.transport.path, "/xh");
+  assert.equal(xh.transport.mode, "packet-up");
+
+  const ws = sb.outbounds.find((o: any) => o.tag === "VLESS-WS-ED");
+  assert.equal(ws.transport.type, "ws");
+  assert.equal(ws.transport.path, "/ws");
+  assert.equal(ws.transport.max_early_data, 2048);
+  assert.equal(ws.transport.early_data_header_name, "Sec-WebSocket-Protocol");
+
+  const hy2a = sb.outbounds.find((o: any) => o.tag === "Hy2-AuthHop");
+  assert.equal(hy2a.server_port, undefined);
+  assert.deepEqual(hy2a.server_ports, ["20000:50000"]);
+  assert.equal(hy2a.hop_interval, "15s");
+  assert.equal(hy2a.hop_interval_max, undefined);
+
+  const hy2b = sb.outbounds.find((o: any) => o.tag === "Hy2-Mport");
+  assert.equal(hy2b.server_port, undefined);
+  assert.deepEqual(hy2b.server_ports, ["30000:40000", "443:443"]);
+  assert.equal(hy2b.hop_interval, "30s");
+  assert.equal(hy2b.hop_interval_max, undefined);
+
+  // Clash 保留 port 字段兼容严格解析器（如 Karing），同时输出 ports
+  assert.match(clash, /name: "Hy2-AuthHop"[\s\S]*?port: 20000[\s\S]*?ports: "20000-50000"/);
+
+  // obfs=none 与 Hex pinSHA256 不输出到 sing-box（避免 Karing / sing-box 拒绝识别）
+  const karingEdge = parseContent([
+    "hy2://pw@k1.example.com:443?sni=k1.example.com&obfs=none&pinSHA256=AA:BB:CC:DD#Hy2-HexPin",
+    "hy2://pw@k2.example.com:443?sni=k2.example.com&pinSHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=#Hy2-B64Pin",
+  ].join("\n")).nodes;
+  const kSb = JSON.parse(buildSingbox(karingEdge));
+  const k1 = kSb.outbounds.find((o: any) => o.tag === "Hy2-HexPin");
+  assert.equal(k1.obfs, undefined);
+  assert.equal(k1.tls.certificate_public_key_sha256, undefined);
+  assert.equal(k1.tls.utls, undefined);
+  const k2 = kSb.outbounds.find((o: any) => o.tag === "Hy2-B64Pin");
+  assert.deepEqual(k2.tls.certificate_public_key_sha256, ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]);
+
+  const ss = sb.outbounds.find((o: any) => o.tag === "SS-ShadowTLS");
+  assert.equal(ss.plugin, undefined); // sing-box 不支持内联 shadow-tls plugin 字段
+
+  const tuic = sb.outbounds.find((o: any) => o.tag === "TUIC-NoSNI");
+  assert.equal(tuic.tls.disable_sni, true);
+
+  // Clash YAML input round-trip for xhttp, ws early data, hy2 ports, shadow-tls
+  const yaml = `proxies:
+  - name: Y-XHTTP
+    type: vless
+    server: xh.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    network: xhttp
+    xhttp-opts:
+      path: /api
+      host: xh.example.com
+      mode: stream-up
+      no-grpc-header: true
+  - name: Y-HY2
+    type: hysteria2
+    server: hy.example.com
+    ports: 20000-30000
+    hop-interval: 20
+    password: pw
+  - name: Y-SS
+    type: ss
+    server: ss.example.com
+    port: 443
+    cipher: aes-256-gcm
+    password: pw
+    plugin: shadow-tls
+    plugin-opts:
+      host: www.apple.com
+      password: stpw
+      version: 3
+`;
+  const yamlParsed = parseContent(yaml);
+  assert.equal(yamlParsed.errors.length, 0);
+  assert.equal(yamlParsed.nodes.length, 3);
+  assert.equal(yamlParsed.nodes[0].network, "xhttp");
+  assert.equal(yamlParsed.nodes[0].xhttpMode, "stream-up");
+  assert.equal(yamlParsed.nodes[0].xhttpNoGrpcHeader, true);
+  assert.equal(yamlParsed.nodes[1].ports, "20000-30000");
+  assert.equal(yamlParsed.nodes[1].hopInterval, "20");
+  assert.equal(yamlParsed.nodes[2].plugin, "shadow-tls;host=www.apple.com;password=stpw;version=3");
 });

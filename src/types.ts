@@ -5,7 +5,9 @@ export type ProxyType =
   | "ss"
   | "hysteria2"
   | "tuic"
-  | "anytls";
+  | "anytls"
+  | "trusttunnel"
+  | "snell";
 
 /**
  * 归一化后的节点。所有字段均可跨协议复用，
@@ -28,12 +30,20 @@ export interface ProxyNode {
   method?: string; // ss 加密方式
 
   // 传输层
-  network?: string; // tcp | ws | grpc | h2
+  network?: string; // tcp | ws | grpc | h2 | httpupgrade | xhttp
   wsPath?: string;
   wsHost?: string;
+  wsMaxEarlyData?: number;
+  wsEarlyDataHeaderName?: string;
   grpcServiceName?: string;
   httpPath?: string;
   httpHost?: string;
+  xhttpPath?: string;
+  xhttpHost?: string;
+  xhttpMode?: string;
+  xhttpHeaders?: Record<string, string>;
+  xhttpNoGrpcHeader?: boolean;
+  xhttpExtra?: string; // JSON string of extra xhttp options
 
   // TLS
   tls?: boolean;
@@ -46,7 +56,7 @@ export interface ProxyNode {
   realityPublicKey?: string;
   realityShortId?: string;
 
-  // ss 插件，原始字符串，如 "obfs-local;obfs=http;obfs-host=x"
+  // ss 插件，原始字符串，如 "obfs-local;obfs=http;obfs-host=x" 或 "shadow-tls;host=x;password=y;version=3"
   plugin?: string;
 
   // Hysteria2
@@ -55,12 +65,33 @@ export interface ProxyNode {
   up?: string;
   down?: string;
   certPin?: string; // pinSHA256
+  ports?: string; // 端口跳跃范围，如 "20000-50000" 或 "443,5000-6000"
+  hopInterval?: string; // 跳跃间隔（秒或区间，如 "30" 或 "15-30"）
 
   // TUIC
   congestionControl?: string;
   udpRelayMode?: string;
   disableSni?: boolean;
   reduceRtt?: boolean;
+
+  // TrustTunnel
+  username?: string;
+  quic?: boolean;
+  bbrProfile?: string;
+  maxConnections?: number;
+  minStreams?: number;
+  maxStreams?: number;
+
+  // Snell
+  psk?: string;
+  snellVersion?: number;
+  reuse?: boolean;
+  snellObfsMode?: string;
+  snellObfsHost?: string;
+  snellObfsPassword?: string;
+  snellObfsVersion?: number;
+  snellObfsAlpn?: string[];
+  snellMode?: string; // v6 sing-box traffic shaping mode
 }
 
 export interface SubRecord {
@@ -95,6 +126,7 @@ export interface SourceSummary {
   nodeCount: number;
   createdAt: number;
   updatedAt: number;
+  lastFetchedAt?: number;
   lastError?: string;
 }
 

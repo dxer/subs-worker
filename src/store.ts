@@ -122,6 +122,7 @@ function rowToSummary(row: SourceRow): SourceSummary {
     nodeCount: Number(row.node_count) || 0,
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
+    ...(row.last_fetched_at ? { lastFetchedAt: Number(row.last_fetched_at) } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
   };
 }

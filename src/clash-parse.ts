@@ -369,19 +369,46 @@ function buildSsPluginStr(pluginName: string, opts: Record<string, unknown> | un
     if (truthy(o.tls)) parts.push("tls=true");
     return parts.join(";");
   }
+  if (pluginName === "shadow-tls") {
+    const parts = ["shadow-tls"];
+    if (o.host) parts.push(`host=${str(o.host)}`);
+    if (o.password) parts.push(`password=${str(o.password)}`);
+    if (o.version !== undefined && o.version !== null && str(o.version)) {
+      parts.push(`version=${str(o.version)}`);
+    }
+    return parts.join(";");
+  }
   return pluginName;
+}
+
+function extractFirstPort(portSpec: string): number {
+  const m = /(\d{1,5})/.exec(portSpec);
+  const n = m ? parseInt(m[1], 10) : 0;
+  return n > 0 && n <= 65535 ? n : 0;
 }
 
 function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
   let rawType = str(raw.type).toLowerCase();
   if (rawType === "hy2") rawType = "hysteria2";
   if (rawType === "shadowsocks") rawType = "ss";
-  const supported: ProxyType[] = ["vmess", "vless", "trojan", "ss", "hysteria2", "tuic", "anytls"];
+  if (rawType === "tt") rawType = "trusttunnel";
+  const supported: ProxyType[] = [
+    "vmess",
+    "vless",
+    "trojan",
+    "ss",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "trusttunnel",
+    "snell",
+  ];
   if (!supported.includes(rawType as ProxyType)) return null;
 
   const type = rawType as ProxyType;
   const server = str(raw.server).trim();
-  const port = toInt(raw.port, 0);
+  const portsField = type === "hysteria2" ? str(raw.ports || "").trim() || undefined : undefined;
+  const port = toInt(raw.port, 0) || (portsField ? extractFirstPort(portsField) : 0);
   if (!server || port <= 0) return null;
   const name = str(raw.name).trim() || `${server}:${port}`;
   const hostFmt = formatHost(server);
@@ -399,16 +426,27 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
   const h2Opts = (raw["h2-opts"] && typeof raw["h2-opts"] === "object"
     ? (raw["h2-opts"] as Record<string, unknown>)
     : undefined);
+  const xhttpOpts = (raw["xhttp-opts"] && typeof raw["xhttp-opts"] === "object"
+    ? (raw["xhttp-opts"] as Record<string, unknown>)
+    : undefined);
   const realityOpts = (raw["reality-opts"] && typeof raw["reality-opts"] === "object"
     ? (raw["reality-opts"] as Record<string, unknown>)
     : undefined);
 
   const isHttpUpgrade = network === "ws" && truthy(wsOpts?.["v2ray-http-upgrade"]);
-  const finalNetwork = isHttpUpgrade ? "httpupgrade" : network;
+  const isXhttp = network === "xhttp" || network === "splithttp";
+  const finalNetwork = isHttpUpgrade ? "httpupgrade" : isXhttp ? "xhttp" : network;
   const wsPath = finalNetwork === "ws" || finalNetwork === "httpupgrade" ? str(wsOpts?.path || "/") : undefined;
   const wsHost =
     finalNetwork === "ws" || finalNetwork === "httpupgrade"
       ? str(wsHeaders?.Host || wsHeaders?.host || "") || undefined
+      : undefined;
+  const wsMaxEarlyData =
+    finalNetwork === "ws" ? toInt(wsOpts?.["max-early-data"], 0) || undefined : undefined;
+  const wsEarlyDataHeaderName =
+    finalNetwork === "ws"
+      ? str(wsOpts?.["early-data-header-name"] || "") ||
+        (wsMaxEarlyData ? "Sec-WebSocket-Protocol" : undefined)
       : undefined;
   const grpcServiceName = network === "grpc" ? str(grpcOpts?.["grpc-service-name"] || "") || undefined : undefined;
   const httpPath = network === "h2" || network === "http" ? str(h2Opts?.path || "/") : undefined;
@@ -416,6 +454,30 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
     network === "h2" || network === "http"
       ? (Array.isArray(h2Opts?.host) ? str(h2Opts?.host[0]) : str(h2Opts?.host)) || undefined
       : undefined;
+  const xhttpPath = isXhttp ? str(xhttpOpts?.path || "/") : undefined;
+  const xhttpHost = isXhttp ? str(xhttpOpts?.host || "") || undefined : undefined;
+  const xhttpMode = isXhttp ? str(xhttpOpts?.mode || "") || undefined : undefined;
+  let xhttpHeaders: Record<string, string> | undefined;
+  let xhttpNoGrpcHeader: boolean | undefined;
+  let xhttpExtra: string | undefined;
+  if (isXhttp && xhttpOpts) {
+    if (xhttpOpts.headers && typeof xhttpOpts.headers === "object" && !Array.isArray(xhttpOpts.headers)) {
+      const hdrs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(xhttpOpts.headers as Record<string, unknown>)) {
+        if (v !== undefined && v !== null) hdrs[k] = String(v);
+      }
+      if (Object.keys(hdrs).length > 0) xhttpHeaders = hdrs;
+    }
+    if (xhttpOpts["no-grpc-header"] !== undefined) {
+      xhttpNoGrpcHeader = truthy(xhttpOpts["no-grpc-header"]);
+    }
+    const extraObj: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(xhttpOpts)) {
+      if (k === "path" || k === "host" || k === "mode" || k === "headers" || k === "no-grpc-header") continue;
+      extraObj[k] = v;
+    }
+    if (Object.keys(extraObj).length > 0) xhttpExtra = JSON.stringify(extraObj);
+  }
 
   const alpn = parseAlpn(raw.alpn);
   const fingerprint = str(raw["client-fingerprint"] || raw.fingerprint || "") || undefined;
@@ -439,10 +501,14 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       scy: security,
       net: finalNetwork,
       type: "none",
-      host: wsHost || httpHost || "",
-      path: wsPath || httpPath || grpcServiceName || "",
+      host: wsHost || httpHost || xhttpHost || "",
+      path: wsPath || httpPath || xhttpPath || grpcServiceName || "",
       tls: tls ? "tls" : "",
     };
+    if (wsMaxEarlyData) jsonObj.ed = wsMaxEarlyData;
+    if (wsEarlyDataHeaderName) jsonObj.eh = wsEarlyDataHeaderName;
+    if (xhttpMode) jsonObj.mode = xhttpMode;
+    if (xhttpExtra) jsonObj.extra = xhttpExtra;
     if (sni) jsonObj.sni = sni;
     if (alpn?.length) jsonObj.alpn = alpn.join(",");
     if (fingerprint) jsonObj.fp = fingerprint;
@@ -461,9 +527,17 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       network: finalNetwork,
       wsPath,
       wsHost,
+      wsMaxEarlyData,
+      wsEarlyDataHeaderName,
       grpcServiceName,
       httpPath,
       httpHost,
+      xhttpPath,
+      xhttpHost,
+      xhttpMode,
+      xhttpHeaders,
+      xhttpNoGrpcHeader,
+      xhttpExtra,
       tls,
       sni,
       alpn,
@@ -493,9 +567,15 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
     if (allowInsecure) qs.set("allowInsecure", "1");
     if (wsPath) qs.set("path", wsPath);
     if (wsHost) qs.set("host", wsHost);
+    if (wsMaxEarlyData) qs.set("ed", String(wsMaxEarlyData));
+    if (wsEarlyDataHeaderName) qs.set("eh", wsEarlyDataHeaderName);
     if (grpcServiceName) qs.set("serviceName", grpcServiceName);
     if (httpPath) qs.set("path", httpPath);
     if (httpHost) qs.set("host", httpHost);
+    if (xhttpPath) qs.set("path", xhttpPath);
+    if (xhttpHost) qs.set("host", xhttpHost);
+    if (xhttpMode) qs.set("mode", xhttpMode);
+    if (xhttpExtra) qs.set("extra", xhttpExtra);
     const uri = `vless://${encodeURIComponent(uuid)}@${hostFmt}:${port}?${qs.toString()}#${encodeURIComponent(name)}`;
     return {
       id: hashStr(uri),
@@ -509,9 +589,17 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       network: finalNetwork,
       wsPath,
       wsHost,
+      wsMaxEarlyData,
+      wsEarlyDataHeaderName,
       grpcServiceName,
       httpPath,
       httpHost,
+      xhttpPath,
+      xhttpHost,
+      xhttpMode,
+      xhttpHeaders,
+      xhttpNoGrpcHeader,
+      xhttpExtra,
       tls,
       sni,
       alpn,
@@ -533,6 +621,8 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
     if (allowInsecure) qs.set("allowInsecure", "1");
     if (wsPath) qs.set("path", wsPath);
     if (wsHost) qs.set("host", wsHost);
+    if (wsMaxEarlyData) qs.set("ed", String(wsMaxEarlyData));
+    if (wsEarlyDataHeaderName) qs.set("eh", wsEarlyDataHeaderName);
     if (grpcServiceName) qs.set("serviceName", grpcServiceName);
     const qStr = qs.toString();
     const uri = `trojan://${encodeURIComponent(password)}@${hostFmt}:${port}${qStr ? "?" + qStr : ""}#${encodeURIComponent(name)}`;
@@ -547,6 +637,8 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       network: finalNetwork,
       wsPath,
       wsHost,
+      wsMaxEarlyData,
+      wsEarlyDataHeaderName,
       grpcServiceName,
       tls: true,
       sni,
@@ -590,13 +682,16 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
     const up = str(raw.up || "") || undefined;
     const down = str(raw.down || "") || undefined;
     const certPin = str(raw.fingerprint || "") || undefined;
+    const hopInterval = str(raw["hop-interval"] ?? "").trim() || undefined;
     const qs = new URLSearchParams();
     if (sni) qs.set("sni", sni);
     if (obfs) qs.set("obfs", obfs);
     if (obfsPassword) qs.set("obfs-password", obfsPassword);
-    if (up) qs.set("up", up);
-    if (down) qs.set("down", down);
+    if (up) qs.set("up", up.replace(/\s+/g, ""));
+    if (down) qs.set("down", down.replace(/\s+/g, ""));
     if (certPin) qs.set("pinSHA256", certPin);
+    if (portsField) qs.set("mport", portsField);
+    if (hopInterval) qs.set("hop-interval", hopInterval);
     if (alpn?.length) qs.set("alpn", alpn.join(","));
     if (allowInsecure) qs.set("insecure", "1");
     const qStr = qs.toString();
@@ -618,6 +713,8 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       up,
       down,
       certPin,
+      ports: portsField,
+      hopInterval,
     };
   }
 
@@ -656,6 +753,103 @@ function mapClashProxy(raw: Record<string, unknown>): ProxyNode | null {
       udpRelayMode,
       disableSni,
       reduceRtt,
+    };
+  }
+
+  if (type === "trusttunnel") {
+    const username = str(raw.username || "") || undefined;
+    const password = str(raw.password || "") || undefined;
+    const sni = str(raw.sni || raw.servername || "") || undefined;
+    const quic = truthy(raw.quic);
+    const congestionControl = str(raw["congestion-controller"] || "") || undefined;
+    const bbrProfile = str(raw["bbr-profile"] || "") || undefined;
+    const maxConnections = toInt(raw["max-connections"], 0) || undefined;
+    const minStreams = toInt(raw["min-streams"], 0) || undefined;
+    const maxStreams = toInt(raw["max-streams"], 0) || undefined;
+    const qs = new URLSearchParams();
+    if (sni) qs.set("sni", sni);
+    if (fingerprint) qs.set("fp", fingerprint);
+    if (alpn?.length) qs.set("alpn", alpn.join(","));
+    if (allowInsecure) qs.set("insecure", "1");
+    if (quic) qs.set("quic", "1");
+    if (congestionControl) qs.set("congestion_control", congestionControl);
+    if (bbrProfile) qs.set("bbr_profile", bbrProfile);
+    if (maxConnections) qs.set("max_connections", String(maxConnections));
+    if (minStreams) qs.set("min_streams", String(minStreams));
+    if (maxStreams) qs.set("max_streams", String(maxStreams));
+    const userInfo =
+      username || password
+        ? `${encodeURIComponent(username || "")}:${encodeURIComponent(password || "")}@`
+        : "";
+    const qStr = qs.toString();
+    const uri = `trusttunnel://${userInfo}${hostFmt}:${port}${qStr ? "?" + qStr : ""}#${encodeURIComponent(name)}`;
+    return {
+      id: hashStr(uri),
+      type,
+      name,
+      uri,
+      server,
+      port,
+      username,
+      password,
+      tls: true,
+      sni,
+      alpn,
+      fingerprint,
+      allowInsecure,
+      quic: quic || undefined,
+      congestionControl,
+      bbrProfile,
+      maxConnections,
+      minStreams,
+      maxStreams,
+    };
+  }
+
+  if (type === "snell") {
+    const psk = str(raw.psk || "");
+    const snellVersion = raw.version !== undefined ? toInt(raw.version, 0) || undefined : undefined;
+    const reuse = raw.reuse !== undefined ? truthy(raw.reuse) : undefined;
+    const obfsOpts =
+      raw["obfs-opts"] && typeof raw["obfs-opts"] === "object"
+        ? (raw["obfs-opts"] as Record<string, unknown>)
+        : undefined;
+    const snellObfsMode = obfsOpts ? str(obfsOpts.mode || "") || undefined : undefined;
+    const snellObfsHost = obfsOpts ? str(obfsOpts.host || "") || undefined : undefined;
+    const snellObfsPassword = obfsOpts ? str(obfsOpts.password || "") || undefined : undefined;
+    const snellObfsVersion =
+      obfsOpts && obfsOpts.version !== undefined ? toInt(obfsOpts.version, 0) || undefined : undefined;
+    const snellObfsAlpn = obfsOpts ? parseAlpn(obfsOpts.alpn) : undefined;
+    const snellMode = str(raw.mode || "") || undefined;
+    const qs = new URLSearchParams();
+    if (snellVersion) qs.set("version", String(snellVersion));
+    if (reuse !== undefined) qs.set("reuse", reuse ? "1" : "0");
+    if (snellObfsMode) qs.set("obfs", snellObfsMode);
+    if (snellObfsHost) qs.set("obfs-host", snellObfsHost);
+    if (snellObfsPassword) qs.set("obfs-password", snellObfsPassword);
+    if (snellObfsVersion) qs.set("obfs-version", String(snellObfsVersion));
+    if (snellObfsAlpn?.length) qs.set("obfs-alpn", snellObfsAlpn.join(","));
+    if (snellMode) qs.set("mode", snellMode);
+    if (fingerprint) qs.set("fp", fingerprint);
+    const qStr = qs.toString();
+    const uri = `snell://${encodeURIComponent(psk)}@${hostFmt}:${port}${qStr ? "?" + qStr : ""}#${encodeURIComponent(name)}`;
+    return {
+      id: hashStr(uri),
+      type,
+      name,
+      uri,
+      server,
+      port,
+      psk,
+      snellVersion,
+      reuse,
+      snellObfsMode,
+      snellObfsHost,
+      snellObfsPassword,
+      snellObfsVersion,
+      snellObfsAlpn,
+      snellMode,
+      fingerprint,
     };
   }
 

@@ -24,6 +24,8 @@ const VALID_TYPES: ProxyType[] = [
   "hysteria2",
   "tuic",
   "anytls",
+  "trusttunnel",
+  "snell",
 ];
 
 async function listAllKeys(kv: KVNamespace, prefix: string): Promise<string[]> {
