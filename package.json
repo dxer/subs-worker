@@ -1,6 +1,19 @@
 {
   "name": "subs-worker",
   "version": "0.1.0",
+  "description": "Zero-runtime-dependency Cloudflare Workers + D1 subscription manager for Clash/Mihomo, sing-box, and Base64",
+  "license": "MIT",
+  "keywords": [
+    "cloudflare-workers",
+    "d1",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "subscription-manager"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
