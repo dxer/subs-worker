@@ -1,8 +1,14 @@
 # subs-worker
 
+[![CI](https://github.com/dxer/subs-worker/actions/workflows/ci.yml/badge.svg)](https://github.com/dxer/subs-worker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dxer/subs-worker)](https://github.com/dxer/subs-worker/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 基于 **Cloudflare Workers + D1** 的轻量级、零运行时依赖自托管代理订阅管理服务。
 
 提供单用户 Web 管理台，支持多种常见协议与订阅源的导入、动态筛选组合、伪节点过滤、批量改名、自定义分流规则，并一键生成 **Base64 / Clash (Mihomo) / Clash Provider / sing-box 1.12+** 订阅链接与二维码。
+
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/dxer/subs-worker)
 
 ---
 
@@ -64,6 +70,8 @@
 需要 Node.js 22+ 与 Cloudflare 账号：
 
 ```bash
+git clone https://github.com/dxer/subs-worker.git
+cd subs-worker
 npm install
 
 # 1. 创建 D1 数据库
@@ -85,7 +93,7 @@ npx wrangler deploy
 3. 在 Worker 的 **Settings → Bindings** 中添加 **D1 Database** 绑定：
    - **Variable name**：必须为 `SUBS`
    - **D1 database**：选择第 1 步创建的数据库
-4. 将本地构建的 `dist/worker.js`（运行 `npm run bundle` 生成，或从 Releases 下载）完整粘贴到 Worker 的 **Edit code** 中并部署。
+4. 将本地构建的 `dist/worker.js`（运行 `npm run bundle` 生成，或从 [GitHub Releases](https://github.com/dxer/subs-worker/releases) 下载）完整粘贴到 Worker 的 **Edit code** 中并部署。
 5. （可选）在 **Settings → Variables and Secrets** 中添加 Secret `SETUP_TOKEN`。
 
 > 部署后请**尽快打开站点完成首次初始化**。表结构会在第一次请求时自动创建（等价于 `migrations/0001_init.sql`）。
