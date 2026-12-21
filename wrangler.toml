@@ -14,11 +14,6 @@ binding = "SUBS"
 database_name = "subs-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
-# 可选：仅从旧版 KV 迁移数据时绑定旧 KV（变量名必须是 LEGACY_KV），迁移完成后可删掉
-# [[kv_namespaces]]
-# binding = "LEGACY_KV"
-# id = "YOUR_OLD_KV_NAMESPACE_ID"
-
 # 可选：启用定时自动刷新在线订阅 + 清理过期会话/限流记录（例如每 6 小时一次）
 # [triggers]
 # crons = ["0 */6 * * *"]

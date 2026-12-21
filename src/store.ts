@@ -7,10 +7,12 @@ import type {
   Env,
   ProxyNode,
   ProxyType,
+  RenameRule,
+  AccessLogEntry,
   SourceRecord,
   SourceSummary,
-  SubRecord,
 } from "./types";
+import { applyRenameRules, isInfoNodeName, sanitizeCustomRules, sanitizeRenameRules } from "./node-transforms";
 
 export function randomId(byteLen = 12): string {
   const bytes = new Uint8Array(byteLen);
@@ -109,12 +111,13 @@ interface SourceRow {
   last_fetched_at: number | null;
   auto_refresh: number;
   fail_count: number;
+  userinfo: string | null;
   created_at: number;
   updated_at: number;
 }
 
 const SOURCE_COLUMNS =
-  "id, user_id, name, type, url, node_count, last_error, last_fetched_at, auto_refresh, fail_count, created_at, updated_at";
+  "id, user_id, name, type, url, node_count, last_error, last_fetched_at, auto_refresh, fail_count, userinfo, created_at, updated_at";
 
 function rowToSummary(row: SourceRow): SourceSummary {
   return {
@@ -129,6 +132,7 @@ function rowToSummary(row: SourceRow): SourceSummary {
     ...(row.last_error ? { lastError: row.last_error } : {}),
     autoRefresh: row.auto_refresh !== 0,
     failCount: Number(row.fail_count) || 0,
+    ...(row.userinfo ? { userinfo: row.userinfo } : {}),
   };
 }
 
@@ -146,6 +150,7 @@ function rowToRecord(row: SourceRow, nodes: ProxyNode[]): SourceRecord {
     ...(row.last_error ? { lastError: row.last_error } : {}),
     autoRefresh: row.auto_refresh !== 0,
     failCount: Number(row.fail_count) || 0,
+    ...(row.userinfo ? { userinfo: row.userinfo } : {}),
   };
 }
 
@@ -159,8 +164,8 @@ export function buildSourceStatements(
   const stmts: D1PreparedStatement[] = [
     db
       .prepare(
-        `INSERT INTO sources (id, user_id, name, type, url, node_count, last_error, last_fetched_at, auto_refresh, fail_count, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sources (id, user_id, name, type, url, node_count, last_error, last_fetched_at, auto_refresh, fail_count, userinfo, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            type = excluded.type,
@@ -170,6 +175,7 @@ export function buildSourceStatements(
            last_fetched_at = COALESCE(excluded.last_fetched_at, sources.last_fetched_at),
            auto_refresh = excluded.auto_refresh,
            fail_count = excluded.fail_count,
+           userinfo = COALESCE(excluded.userinfo, sources.userinfo),
            updated_at = excluded.updated_at`
       )
       .bind(
@@ -183,6 +189,7 @@ export function buildSourceStatements(
         rec.lastFetchedAt ?? null,
         rec.autoRefresh === false ? 0 : 1,
         rec.failCount ?? 0,
+        rec.userinfo ?? null,
         rec.createdAt || now,
         now
       ),
@@ -224,7 +231,7 @@ export async function updateSourceMeta(env: Env, rec: SourceRecord): Promise<voi
   await env.SUBS.prepare(
     `UPDATE sources SET name = ?, type = ?, url = ?, last_error = ?,
        last_fetched_at = COALESCE(?, last_fetched_at),
-       auto_refresh = ?, fail_count = ?, updated_at = ?
+       auto_refresh = ?, fail_count = ?, userinfo = COALESCE(?, userinfo), updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -235,6 +242,7 @@ export async function updateSourceMeta(env: Env, rec: SourceRecord): Promise<voi
       rec.lastFetchedAt ?? null,
       rec.autoRefresh === false ? 0 : 1,
       rec.failCount ?? 0,
+      rec.userinfo ?? null,
       now,
       rec.id
     )
@@ -393,6 +401,9 @@ interface ComboRow {
   node_count: number;
   missing_count: number;
   prefixes_json: string | null;
+  rename_rules_json: string | null;
+  filter_info_nodes: number;
+  custom_rules: string | null;
   sort_mode: string | null;
   access_count: number;
   last_accessed_at: number | null;
@@ -417,7 +428,17 @@ interface ComboRuleRow {
 }
 
 const COMBO_COLUMNS =
-  "id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at";
+  "id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, rename_rules_json, filter_info_nodes, custom_rules, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at";
+
+function parseRenameRulesJson(raw: string | null): RenameRule[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const cleaned = sanitizeRenameRules(JSON.parse(raw));
+    return cleaned.length > 0 ? cleaned : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function parsePrefixesJson(raw: string | null): Record<string, string> | undefined {
   if (!raw) return undefined;
@@ -480,6 +501,9 @@ function buildCombo(
   const rules = ruleRows.filter((r) => r.combo_id === row.id).map(parseRuleRow);
   const dedupe = Boolean(row.dedupe);
   const prefixes = parsePrefixesJson(row.prefixes_json);
+  const renameRules = parseRenameRulesJson(row.rename_rules_json);
+  const filterInfoNodes = Boolean(row.filter_info_nodes);
+  const customRules = row.custom_rules || undefined;
   const sortMode = normalizeSortMode(row.sort_mode);
   return {
     id: row.id,
@@ -492,6 +516,9 @@ function buildCombo(
     nodeCount: Number(row.node_count) || 0,
     missingCount: Number(row.missing_count) || 0,
     ...(prefixes ? { prefixes } : {}),
+    ...(renameRules ? { renameRules } : {}),
+    filterInfoNodes,
+    ...(customRules ? { customRules } : {}),
     sortMode,
     accessCount: Number(row.access_count) || 0,
     ...(row.last_accessed_at ? { lastAccessedAt: Number(row.last_accessed_at) } : {}),
@@ -510,11 +537,14 @@ export function buildComboStatements(
   const now = rec.updatedAt || Date.now();
   const prefixesJson =
     rec.prefixes && Object.keys(rec.prefixes).length > 0 ? JSON.stringify(rec.prefixes) : null;
+  const cleanRename = sanitizeRenameRules(rec.renameRules);
+  const renameRulesJson = cleanRename.length > 0 ? JSON.stringify(cleanRename) : null;
+  const customRules = sanitizeCustomRules(rec.customRules) ?? null;
   stmts.push(
     db
       .prepare(
-        `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, rename_rules_json, filter_info_nodes, custom_rules, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            dedupe = excluded.dedupe,
@@ -522,6 +552,9 @@ export function buildComboStatements(
            node_count = excluded.node_count,
            missing_count = excluded.missing_count,
            prefixes_json = excluded.prefixes_json,
+           rename_rules_json = excluded.rename_rules_json,
+           filter_info_nodes = excluded.filter_info_nodes,
+           custom_rules = excluded.custom_rules,
            sort_mode = excluded.sort_mode,
            expires_at = excluded.expires_at,
            updated_at = excluded.updated_at`
@@ -535,6 +568,9 @@ export function buildComboStatements(
         rec.nodeCount ?? 0,
         rec.missingCount ?? 0,
         prefixesJson,
+        renameRulesJson,
+        rec.filterInfoNodes ? 1 : 0,
+        customRules,
         normalizeSortMode(rec.sortMode),
         rec.accessCount ?? 0,
         rec.lastAccessedAt ?? null,
@@ -654,12 +690,62 @@ export async function deleteCombo(env: Env, id: string, userId?: number): Promis
   ]);
 }
 
-export async function recordComboAccess(env: Env, id: string): Promise<void> {
-  await env.SUBS.prepare(
-    "UPDATE combos SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?"
+export async function recordComboAccess(
+  env: Env,
+  id: string,
+  meta?: { target?: string; userAgent?: string; ip?: string; status?: number }
+): Promise<void> {
+  const now = Date.now();
+  const stmts: D1PreparedStatement[] = [
+    env.SUBS.prepare(
+      "UPDATE combos SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?"
+    ).bind(now, id),
+  ];
+  if (meta) {
+    stmts.push(
+      env.SUBS.prepare(
+        "INSERT INTO access_logs (combo_id, target, user_agent, ip, status, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+      ).bind(
+        id,
+        String(meta.target || "base64").slice(0, 32),
+        meta.userAgent ? String(meta.userAgent).slice(0, 180) : null,
+        meta.ip ? String(meta.ip).slice(0, 64) : null,
+        meta.status ?? 200,
+        now
+      )
+    );
+  }
+  await env.SUBS.batch(stmts);
+}
+
+export async function listComboAccessLogs(
+  env: Env,
+  comboId: string,
+  limit = 30
+): Promise<AccessLogEntry[]> {
+  const cap = Math.max(1, Math.min(100, limit));
+  const res = await env.SUBS.prepare(
+    "SELECT id, combo_id, target, user_agent, ip, status, created_at FROM access_logs WHERE combo_id = ? ORDER BY created_at DESC, id DESC LIMIT ?"
   )
-    .bind(Date.now(), id)
-    .run();
+    .bind(comboId, cap)
+    .all<{
+      id: number;
+      combo_id: string;
+      target: string;
+      user_agent: string | null;
+      ip: string | null;
+      status: number;
+      created_at: number;
+    }>();
+  return (res.results ?? []).map((r) => ({
+    id: Number(r.id),
+    comboId: r.combo_id,
+    target: r.target,
+    ...(r.user_agent ? { userAgent: r.user_agent } : {}),
+    ...(r.ip ? { ip: r.ip } : {}),
+    status: Number(r.status),
+    createdAt: Number(r.created_at),
+  }));
 }
 
 export async function rotateComboId(
@@ -673,8 +759,8 @@ export async function rotateComboId(
   const now = Date.now();
   await env.SUBS.batch([
     env.SUBS.prepare(
-      `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at)
-       SELECT ?, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, sort_mode, 0, NULL, expires_at, created_at, ?
+      `INSERT INTO combos (id, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, rename_rules_json, filter_info_nodes, custom_rules, sort_mode, access_count, last_accessed_at, expires_at, created_at, updated_at)
+       SELECT ?, user_id, name, dedupe, enabled, node_count, missing_count, prefixes_json, rename_rules_json, filter_info_nodes, custom_rules, sort_mode, 0, NULL, expires_at, created_at, ?
        FROM combos WHERE id = ?`
     ).bind(newId, now, oldId),
     env.SUBS.prepare(
@@ -750,6 +836,7 @@ function uriFingerprint(uri: string): string | null {
 export interface ResolvedCombo {
   nodes: ProxyNode[];
   missingCount: number;
+  userinfo?: string;
 }
 
 function splitKeywords(pattern?: string): string[] {
@@ -790,8 +877,15 @@ export function resolveComboWithSources(
   const seenUri = new Set<string>();
   const seenEndpoint = new Set<string>();
   const dedupeEndpoint = Boolean(combo.dedupe);
+  const filterInfo = Boolean(combo.filterInfoNodes);
   const prefixes = combo.prefixes || {};
   let missingCount = 0;
+  let userinfo: string | undefined;
+  const seenSourceIds = new Set<string>();
+  const trackUserinfo = (source: SourceRecord) => {
+    if (!userinfo && source.type === "online" && source.userinfo) userinfo = source.userinfo;
+    seenSourceIds.add(source.id);
+  };
 
   // 按 sourceId 缓存 uri 与指纹索引，避免同一订阅源多个 item 重复构建 Map
   const uriIndexCache = new Map<string, Map<string, ProxyNode>>();
@@ -814,6 +908,7 @@ export function resolveComboWithSources(
   };
 
   const pushNode = (node: ProxyNode, sourceId: string) => {
+    if (filterInfo && isInfoNodeName(node.name)) return;
     if (seenUri.has(node.uri)) return;
     if (dedupeEndpoint) {
       const ep = `${node.type}|${node.server.toLowerCase()}|${node.port}`;
@@ -830,6 +925,7 @@ export function resolveComboWithSources(
       missingCount += item.uris.length;
       continue;
     }
+    trackUserinfo(source);
     const { byUri, byFp } = getIndexes(source);
     for (const uri of item.uris) {
       let node = byUri.get(uri);
@@ -850,24 +946,27 @@ export function resolveComboWithSources(
         ? [sourceMap.get(rule.sourceId)!]
         : [];
     for (const src of targets) {
+      trackUserinfo(src);
       for (const node of matchRuleNodes(src.nodes, rule)) pushNode(node, src.id);
     }
   }
 
+  const finalNodes = combo.renameRules?.length ? applyRenameRules(out, combo.renameRules) : out;
+
   const sortMode = normalizeSortMode(combo.sortMode);
   if (sortMode === "region") {
     const orderMap = new Map(REGION_ORDER.map((r, i) => [r, i]));
-    out.sort((a, b) => {
+    finalNodes.sort((a, b) => {
       const ra = orderMap.get(detectNodeRegion(a.name)) ?? REGION_ORDER.length;
       const rb = orderMap.get(detectNodeRegion(b.name)) ?? REGION_ORDER.length;
       if (ra !== rb) return ra - rb;
       return (a.name || "").localeCompare(b.name || "", "zh-CN");
     });
   } else if (sortMode === "name") {
-    out.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN"));
+    finalNodes.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN"));
   }
 
-  return { nodes: out, missingCount };
+  return { nodes: finalNodes, missingCount, userinfo };
 }
 
 /** 并行批量读取所需订阅源并解析组合节点。 */
@@ -1002,43 +1101,15 @@ export async function importBackup(
   return { sourcesCount: sources.length, combosCount: combos.length };
 }
 
-/* ----------------------------- 兼容旧版 /sub 链接 ----------------------------- */
-
-export async function getLegacySub(env: Env, id: string): Promise<SubRecord | null> {
-  const row = await env.SUBS.prepare(
-    "SELECT id, nodes_json, created_at FROM legacy_subs WHERE id = ?"
-  )
-    .bind(id)
-    .first<{ id: string; nodes_json: string; created_at: number }>();
-  if (row) {
-    try {
-      const nodes = JSON.parse(row.nodes_json) as ProxyNode[];
-      if (!Array.isArray(nodes)) return null;
-      return { id: row.id, name: row.id, createdAt: Number(row.created_at) || 0, nodes };
-    } catch {
-      return null;
-    }
-  }
-  // 迁移前（尚未执行 /api/migrate-kv）仍可直接读取旧 KV 里的 sub:<id> 数据
-  if (env.LEGACY_KV) {
-    const raw = await env.LEGACY_KV.get("sub:" + id);
-    if (raw) {
-      try {
-        return JSON.parse(raw) as SubRecord;
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
-}
-
 /* ----------------------------- 过期数据清理 ----------------------------- */
+
+const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function cleanupExpired(env: Env): Promise<void> {
   const now = Date.now();
   await env.SUBS.batch([
     env.SUBS.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
     env.SUBS.prepare("DELETE FROM rate_limits WHERE reset_at <= ?").bind(now),
+    env.SUBS.prepare("DELETE FROM access_logs WHERE created_at <= ?").bind(now - LOG_RETENTION_MS),
   ]);
 }

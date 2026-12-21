@@ -8,31 +8,6 @@ import { resetSchemaCacheForTests } from "../src/db";
 import type { Env } from "../src/types";
 import { SqliteD1 } from "./d1-shim";
 
-class LocalKV {
-  public map = new Map<string, string>();
-  async get(key: string): Promise<string | null> {
-    return this.map.has(key) ? this.map.get(key)! : null;
-  }
-  async put(key: string, value: string): Promise<void> {
-    this.map.set(key, value);
-  }
-  async delete(key: string): Promise<void> {
-    this.map.delete(key);
-  }
-  async list(opts?: { prefix?: string; cursor?: string }): Promise<{
-    keys: { name: string }[];
-    list_complete: boolean;
-    cursor?: string;
-  }> {
-    const prefix = opts?.prefix || "";
-    const keys: { name: string }[] = [];
-    for (const k of Array.from(this.map.keys()).sort()) {
-      if (k.startsWith(prefix)) keys.push({ name: k });
-    }
-    return { keys, list_complete: true };
-  }
-}
-
 let nextTestIp = 1;
 function makeEnv(extra: Partial<Env> = {}): Env & { rawDb: SqliteD1; ip: string } {
   resetSchemaCacheForTests();
@@ -292,7 +267,7 @@ test("Auth lifecycle: setup token, login rate-limit, bearer session, password ch
   res = await req(env, "/api/sources", { token: token2 });
   assert.equal(res.status, 401);
 
-  // 连续错误登录触发 KV 限流 (10 次后第 11 次返回 429)
+  // 连续错误登录触发 D1 限流 (10 次后第 11 次返回 429)
   for (let i = 0; i < 10; i++) {
     const r = await req(env, "/api/login", {
       method: "POST",
@@ -632,7 +607,6 @@ test("D1 atomic setup: concurrent initialization lets only one user win", async 
   const session = await req(env, "/api/session");
   const sessionJson = (await session.json()) as any;
   assert.equal(sessionJson.needsSetup, false);
-  assert.equal(sessionJson.legacyKvBound, false);
   assert.equal(sessionJson.user, null);
 
   const loginLoser = await req(env, "/api/login", {
@@ -684,101 +658,6 @@ test("D1 sessions: logout revokes only that token; password change revokes all s
   const token3 = ((await passed.json()) as any).token as string;
   assert.equal((await req(env, "/api/sources", { token: token2 })).status, 401);
   assert.equal((await req(env, "/api/sources", { token: token3 })).status, 200);
-});
-
-test("Legacy KV migration endpoint imports sources, combos and sub links idempotently", async () => {
-  const kv = new LocalKV();
-  const allNodes = parseContent(SAMPLE_URIS.join("\n")).nodes;
-  const now = Date.now() - 10_000;
-  kv.map.set(
-    "src:s1",
-    JSON.stringify({
-      id: "s1",
-      name: "Old Source",
-      type: "local",
-      nodes: allNodes,
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
-  kv.map.set(
-    "combo:c1",
-    JSON.stringify({
-      id: "c1",
-      name: "Old Combo",
-      items: [{ sourceId: "s1", uris: [SAMPLE_URIS[0], SAMPLE_URIS[2]] }],
-      dedupe: false,
-      enabled: true,
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
-  const legacyNode = parseContent(SAMPLE_URIS[3]).nodes;
-  kv.map.set(
-    "sub:legacy1",
-    JSON.stringify({ id: "legacy1", name: "legacy", createdAt: now, nodes: legacyNode })
-  );
-  kv.map.set(
-    "auth:credentials",
-    JSON.stringify({ username: "old", salt: "s", hash: "h", iterations: 100000, createdAt: now })
-  );
-
-  const env = makeEnv({ LEGACY_KV: kv as unknown as KVNamespace });
-  const setupRes = await req(env, "/api/setup", {
-    method: "POST",
-    body: JSON.stringify({ username: "admin", password: "password123" }),
-  });
-  const token = ((await setupRes.json()) as any).token as string;
-
-  // 迁移前旧 /sub 链接仍可通过 LEGACY_KV 回退读取
-  assert.equal((await req(env, "/sub/legacy1?target=base64")).status, 200);
-
-  const mig = await req(env, "/api/migrate-kv", { method: "POST", token });
-  assert.equal(mig.status, 200);
-  const migJson = (await mig.json()) as any;
-  assert.equal(migJson.ok, true);
-  assert.equal(migJson.sources, 1);
-  assert.equal(migJson.combos, 1);
-  assert.equal(migJson.legacySubs, 1);
-  assert.equal(migJson.credentialsSkipped, true);
-
-  const sourcesRes = await req(env, "/api/sources", { token });
-  const sources = (await sourcesRes.json()) as any[];
-  assert.equal(sources.length, 1);
-  assert.equal(sources[0].id, "s1");
-  assert.equal(sources[0].name, "Old Source");
-  assert.equal(sources[0].nodeCount, 7);
-
-  const sourceDetailRes = await req(env, "/api/sources/s1", { token });
-  assert.equal(((await sourceDetailRes.json()) as any).nodes.length, 7);
-
-  const combosRes = await req(env, "/api/combos", { token });
-  const combos = (await combosRes.json()) as any[];
-  assert.equal(combos.length, 1);
-  assert.equal(combos[0].id, "c1");
-  assert.equal(combos[0].nodeCount, 2);
-  assert.match(combos[0].links.singboxNoTun, /target=singbox&tun=0$/);
-  assert.equal((await req(env, "/sub/c1?target=clash-provider")).status, 200);
-  assert.equal((await req(env, "/sub/legacy1?target=base64")).status, 200);
-
-  const migSession = (await (await req(env, "/api/session", { token })).json()) as any;
-  assert.equal(migSession.legacyKvBound, true);
-
-  // 重复迁移幂等，不产生重复记录 / 冲突
-  const again = await req(env, "/api/migrate-kv", { method: "POST", token });
-  assert.equal(again.status, 200);
-  assert.equal(((await (await req(env, "/api/sources", { token })).json()) as any[]).length, 1);
-  assert.equal(((await (await req(env, "/api/combos", { token })).json()) as any[]).length, 1);
-
-  // 未绑定 LEGACY_KV 时明确报错
-  const noKvEnv = makeEnv();
-  const ns = await req(noKvEnv, "/api/setup", {
-    method: "POST",
-    body: JSON.stringify({ username: "admin", password: "password123" }),
-  });
-  const nsToken = ((await ns.json()) as any).token as string;
-  const bad = await req(noKvEnv, "/api/migrate-kv", { method: "POST", token: nsToken });
-  assert.equal(bad.status, 400);
 });
 
 test("Login rate limit is consumed atomically and cleared on successful login", async () => {
@@ -1231,16 +1110,211 @@ test("D1 schema upgrades cleanly from v1 to v2 and drops duplicate idx_combo_ite
 
   await ensureSchema(env);
   const ver = await env.SUBS.prepare("SELECT value FROM meta WHERE key = 'schema_version'").first<{ value: string }>();
-  assert.equal(ver?.value, "2");
+  assert.equal(ver?.value, "3");
   const dupIdx = await env.SUBS.prepare(
     "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_combo_items_combo'"
   ).first<{ name: string }>();
   assert.equal(dupIdx, null);
+  const legacyTbl = await env.SUBS.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'legacy_subs'"
+  ).first<{ name: string }>();
+  assert.equal(legacyTbl, null);
+  const logsTbl = await env.SUBS.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'access_logs'"
+  ).first<{ name: string }>();
+  assert.ok(logsTbl);
   const srcCols = await env.SUBS.prepare("PRAGMA table_info(sources)").all<{ name: string }>();
   assert.ok(srcCols.results.some((c) => c.name === "auto_refresh"));
   assert.ok(srcCols.results.some((c) => c.name === "fail_count"));
+  assert.ok(srcCols.results.some((c) => c.name === "userinfo"));
   const comboCols = await env.SUBS.prepare("PRAGMA table_info(combos)").all<{ name: string }>();
   assert.ok(comboCols.results.some((c) => c.name === "prefixes_json"));
+  assert.ok(comboCols.results.some((c) => c.name === "rename_rules_json"));
+  assert.ok(comboCols.results.some((c) => c.name === "filter_info_nodes"));
+  assert.ok(comboCols.results.some((c) => c.name === "custom_rules"));
   assert.ok(comboCols.results.some((c) => c.name === "access_count"));
   assert.ok(comboCols.results.some((c) => c.name === "expires_at"));
+});
+
+test("Surge config and sing-box JSON outbounds import cleanly", async () => {
+  const surge = `
+[General]
+loglevel = notify
+
+[Proxy]
+HK-Snell = snell, hk.example.com, 8443, psk=mypsk, version=4, obfs=http, obfs-host=bing.com, reuse=true
+SG-SS = ss, sg.example.com, 8388, encrypt-method=aes-256-gcm, password=pw123
+JP-Trojan = trojan, jp.example.com, 443, password=tpw, sni=jp.example.com, ws=true, ws-path=/ws, ws-headers=Host:jp.cdn.com
+US-Hy2 = hysteria2, us.example.com, 443, password=hpw, sni=us.example.com, download-bandwidth=200, port-hopping=20000-30000
+`;
+  const surgeRes = parseContent(surge);
+  assert.equal(surgeRes.errors.length, 0);
+  assert.equal(surgeRes.nodes.length, 4);
+  assert.equal(surgeRes.nodes[0].type, "snell");
+  assert.equal(surgeRes.nodes[0].snellVersion, 4);
+  assert.equal(surgeRes.nodes[0].snellObfsHost, "bing.com");
+  assert.equal(surgeRes.nodes[1].type, "ss");
+  assert.equal(surgeRes.nodes[2].type, "trojan");
+  assert.equal(surgeRes.nodes[2].wsHost, "jp.cdn.com");
+  assert.equal(surgeRes.nodes[3].type, "hysteria2");
+  assert.equal(surgeRes.nodes[3].ports, "20000-30000");
+
+  const sbJson = JSON.stringify({
+    outbounds: [
+      { type: "direct", tag: "direct" },
+      { type: "selector", tag: "proxy", outbounds: ["HK-VLESS"] },
+      {
+        type: "vless",
+        tag: "HK-VLESS",
+        server: "hk.sb.example.com",
+        server_port: 443,
+        uuid: "11111111-1111-1111-1111-111111111111",
+        flow: "xtls-rprx-vision",
+        tls: { enabled: true, server_name: "www.apple.com", reality: { enabled: true, public_key: "PUBKEY", short_id: "01ab" } },
+      },
+      {
+        type: "snell",
+        tag: "JP-Snell6",
+        server: "jp.sb.example.com",
+        server_port: 9443,
+        version: 6,
+        psk: "snell6psk",
+        mode: "default",
+      },
+    ],
+  });
+  const sbRes = parseContent(sbJson);
+  assert.equal(sbRes.errors.length, 0);
+  assert.equal(sbRes.nodes.length, 2);
+  assert.equal(sbRes.nodes[0].type, "vless");
+  assert.equal(sbRes.nodes[0].realityPublicKey, "PUBKEY");
+  assert.equal(sbRes.nodes[1].type, "snell");
+  assert.equal(sbRes.nodes[1].snellVersion, 6);
+  assert.equal(sbRes.nodes[1].snellMode, "default");
+});
+
+test("filterInfoNodes, renameRules, customRules, singbox-outbounds, headers, Karing UA, and access logs work", async () => {
+  const env = makeEnv();
+  const setupRes = await req(env, "/api/setup", {
+    method: "POST",
+    body: JSON.stringify({ username: "admin", password: "password123" }),
+  });
+  const token = ((await setupRes.json()) as any).token as string;
+
+  // 模拟带 Subscription-Userinfo 响应头的在线订阅
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      [
+        "trojan://pw1@hk.example.com:443?sni=hk.example.com#HK-01-倍1",
+        "trojan://pw2@us.example.com:443?sni=us.example.com#US-01",
+        "trojan://pw3@info.example.com:443?sni=info.example.com#剩余流量：99GB",
+      ].join("\n"),
+      {
+        status: 200,
+        headers: {
+          "content-type": "text/plain",
+          "subscription-userinfo": "upload=1024; download=2048; total=1048576; expire=1900000000",
+        },
+      }
+    )) as typeof fetch;
+
+  let src: any;
+  try {
+    const sr = await req(env, "/api/sources", {
+      method: "POST",
+      token,
+      body: JSON.stringify({ name: "Online-UI", type: "online", url: "https://provider.example.com/sub" }),
+    });
+    assert.equal(sr.status, 200);
+    src = await sr.json();
+    assert.equal(src.userinfo, "upload=1024; download=2048; total=1048576; expire=1900000000");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const cr = await req(env, "/api/combos", {
+    method: "POST",
+    token,
+    body: JSON.stringify({
+      name: "我的组合",
+      rules: [{ sourceId: src.id }],
+      filterInfoNodes: true,
+      renameRules: [
+        { find: "-倍1", replace: "", regex: false },
+        { find: "^US-", replace: "美国-", regex: true },
+        { find: "(a+)+$", replace: "bad", regex: true }, // 危险正则应被安全忽略
+      ],
+      customRules: "DOMAIN-SUFFIX,internal.corp,DIRECT\nIP-CIDR,1.2.3.4/32,REJECT,no-resolve",
+    }),
+  });
+  assert.equal(cr.status, 200);
+  const combo = (await cr.json()) as any;
+  assert.equal(combo.nodeCount, 2); // 伪节点已过滤
+  assert.equal(combo.renameRules.length, 2); // 危险正则已剔除
+  assert.match(combo.links.singboxOutbounds, /target=singbox-outbounds$/);
+
+  // Karing UA 自动识别为 Clash，带中文名响应头与流量信息头
+  const karingRes = await req(env, `/sub/${combo.id}`, {
+    headers: { "user-agent": "Karing/1.1.0" },
+  });
+  assert.equal(karingRes.status, 200);
+  assert.match(karingRes.headers.get("content-type") || "", /yaml/);
+  assert.match(karingRes.headers.get("profile-title") || "", /^base64:/);
+  assert.match(karingRes.headers.get("content-disposition") || "", /filename\*=UTF-8''/);
+  assert.equal(
+    karingRes.headers.get("subscription-userinfo"),
+    "upload=1024; download=2048; total=1048576; expire=1900000000"
+  );
+  const karingBody = await karingRes.text();
+  assert.match(karingBody, /HK-01/);
+  assert.match(karingBody, /美国-01/);
+  assert.doesNotMatch(karingBody, /剩余流量/);
+  assert.match(karingBody, /DOMAIN-SUFFIX,internal\.corp,DIRECT/);
+
+  // ?rules=lite / ?mirror=self / ?groups=region / ?adblock=1 端到端路由断言
+  const clashAdvRes = await req(
+    env,
+    `/sub/${combo.id}?target=clash&mirror=self&groups=region&adblock=1`
+  );
+  assert.equal(clashAdvRes.status, 200);
+  const clashAdv = await clashAdvRes.text();
+  assert.match(clashAdv, /\/rules\/meta\/geosite\/category-ads-all\.mrs/);
+  assert.match(clashAdv, /🇭🇰 香港/);
+  assert.match(clashAdv, /🇺🇸 美国/);
+
+  const clashLiteRes = await req(env, `/sub/${combo.id}?target=clash&rules=lite`);
+  assert.equal(clashLiteRes.status, 200);
+  assert.doesNotMatch(await clashLiteRes.text(), /rule-providers:/);
+
+  // sing-box 纯 outbounds 模式
+  const sbOutRes = await req(env, `/sub/${combo.id}?target=singbox-outbounds`);
+  assert.equal(sbOutRes.status, 200);
+  const sbOut = (await sbOutRes.json()) as any;
+  assert.ok(Array.isArray(sbOut.outbounds));
+  assert.equal(sbOut.outbounds.length, 2);
+  assert.equal(sbOut.route, undefined);
+
+  // sing-box 自定义规则注入
+  const sbFullRes = await req(env, `/sub/${combo.id}?target=singbox&tun=0&rules=lite`);
+  assert.equal(sbFullRes.status, 200);
+  const sbFull = (await sbFullRes.json()) as any;
+  assert.ok(
+    sbFull.route.rules.some(
+      (r: any) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("internal.corp") && r.outbound === "direct"
+    )
+  );
+  assert.ok(
+    sbFull.route.rules.some(
+      (r: any) => Array.isArray(r.ip_cidr) && r.ip_cidr.includes("1.2.3.4/32") && r.action === "reject"
+    )
+  );
+
+  // 访问日志查询
+  const logsRes = await req(env, `/api/combos/${combo.id}/logs`, { token });
+  assert.equal(logsRes.status, 200);
+  const logs = (await logsRes.json()) as any[];
+  assert.ok(logs.length >= 4);
+  assert.ok(logs.some((l) => l.target === "clash" && String(l.userAgent).includes("Karing")));
+  assert.ok(logs.some((l) => l.target === "singbox-outbounds"));
 });

@@ -139,7 +139,15 @@ export async function readJsonBody(req: Request): Promise<Record<string, unknown
 
 /* ----------------------------- 拉取远端订阅（逐跳校验重定向） ----------------------------- */
 
-export async function fetchRemoteText(rawUrl: string): Promise<string> {
+export function sanitizeHeaderValue(raw: string | null | undefined, maxLen = 256): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/[\r\n\0-\x1f\x7f]+/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, maxLen);
+}
+
+/** 拉取远端订阅文本并提取安全的 Subscription-Userinfo 响应头。 */
+export async function fetchRemoteSubscription(rawUrl: string): Promise<{ text: string; userinfo?: string }> {
   let current = validateRemoteUrl(rawUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -160,11 +168,17 @@ export async function fetchRemoteText(rawUrl: string): Promise<string> {
       }
 
       if (!res.ok) throw new HttpError(502, `拉取订阅失败：HTTP ${res.status}`);
-      return await readStreamLimited(
+      const rawUserinfo = res.headers.get("subscription-userinfo");
+      const userinfo =
+        rawUserinfo && /^[A-Za-z0-9_=;.\s-]+$/.test(rawUserinfo)
+          ? sanitizeHeaderValue(rawUserinfo, 256)
+          : undefined;
+      const text = await readStreamLimited(
         res.body,
         Number(res.headers.get("content-length") || 0),
         MAX_REMOTE_BYTES
       );
+      return { text, userinfo };
     }
     throw new HttpError(502, "拉取订阅失败：重定向次数过多");
   } catch (e) {
@@ -173,6 +187,10 @@ export async function fetchRemoteText(rawUrl: string): Promise<string> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchRemoteText(rawUrl: string): Promise<string> {
+  return (await fetchRemoteSubscription(rawUrl)).text;
 }
 
 /* ----------------------------- 响应头 ----------------------------- */

@@ -116,27 +116,13 @@ export const UI_HTML = `<!doctype html>
     </section>
 
     <div id="tabSubs" class="tab-panel">
-      <section id="srcFormCard" class="card">
-        <h2 id="srcFormTitle">新建订阅</h2>
-        <input id="srcName" class="input" placeholder="订阅名称">
-        <div class="toggle-type">
-          <button id="typeLocal" class="tab active">本地订阅</button>
-          <button id="typeOnline" class="tab">在线订阅</button>
-        </div>
-        <textarea id="srcText" class="textarea" placeholder="粘贴节点：vmess:// vless:// trojan:// ss:// hysteria2:// tuic:// anytls:// trusttunnel:// tt:// snell://、base64 或 Clash YAML"></textarea>
-        <input id="srcUrl" class="input hidden" placeholder="https://example.com/sub">
-        <div class="row">
-          <button id="srcCreate" class="primary">创建订阅</button>
-          <button id="srcPreview">预览解析</button>
-          <button id="srcCancel" class="hidden">取消编辑</button>
-          <span id="srcMsg" class="msg"></span>
-        </div>
-        <div id="srcPreviewBox" class="preview-box hidden"></div>
-      </section>
       <section class="card">
         <div class="card-head">
           <h2>订阅列表 <span id="srcCount" class="badge">0</span></h2>
-          <button id="refreshAllBtn" class="sm">全部刷新在线订阅</button>
+          <div class="head-actions">
+            <button id="refreshAllBtn" class="sm">全部刷新在线订阅</button>
+            <button id="openNewSrcBtn" type="button" class="sm primary">+ 新建订阅</button>
+          </div>
         </div>
         <div class="sub-filter">
           <input id="srcSearch" class="input" placeholder="搜索订阅名称或链接…">
@@ -151,62 +137,123 @@ export const UI_HTML = `<!doctype html>
     </div>
 
     <div id="tabCombos" class="tab-panel hidden">
-      <section id="comboFormCard" class="card">
-        <h2 id="comboFormTitle">新建组合订阅</h2>
-        <input id="comboName" class="input" placeholder="组合订阅名称">
-        <p class="picker-hint">从下方订阅中手动勾选节点（可跨多个订阅）：</p>
-        <div class="picker-bar">
-          <input id="pickerSearch" class="input" placeholder="搜索节点名称、地址或协议…">
-          <button id="pickerExpandAll" class="sm">展开全部</button>
-          <button id="pickerCollapseAll" class="sm">折叠全部</button>
-        </div>
-        <div id="comboPicker" class="picker"></div>
-        <div class="rules-box">
-          <div class="rules-head">
-            <span>动态筛选规则（可选，订阅源刷新后自动按规则匹配节点）</span>
-            <button type="button" id="addRuleBtn" class="sm">+ 添加筛选规则</button>
-          </div>
-          <div id="comboRulesBox"></div>
-        </div>
-        <div id="comboMissingWarn" class="warn-box hidden">
-          <span id="comboMissingText"></span>
-          <button id="comboCleanMissing" class="sm">清理失效节点</button>
-        </div>
-        <div class="row combo-opts-row">
-          <label class="check-inline">
-            <input id="comboDedupe" type="checkbox">
-            <span>按协议+地址+端口去重</span>
-          </label>
-          <label class="opt-inline">
-            <span>排序</span>
-            <select id="comboSort" class="select-sm">
-              <option value="manual">默认顺序</option>
-              <option value="region">按地区</option>
-              <option value="name">按名称</option>
-            </select>
-          </label>
-          <label class="opt-inline">
-            <span>过期时间（可选）</span>
-            <input id="comboExpires" type="datetime-local" class="input-sm">
-          </label>
-        </div>
-        <div class="row">
-          <button id="comboCreate" class="primary">生成组合订阅</button>
-          <button id="comboPreviewBtn" type="button">预览最终节点</button>
-          <button id="comboCancel" class="hidden">取消编辑</button>
-          <span id="comboSelCount" class="sel-count">已选 0</span>
-          <span id="comboMsg" class="msg"></span>
-        </div>
-        <div id="comboPreviewBox" class="preview-box hidden"></div>
-        <div id="comboNewLinks" class="links"></div>
-      </section>
       <section class="card">
-        <h2>组合订阅列表 <span id="comboCount" class="badge">0</span></h2>
+        <div class="card-head">
+          <h2>组合订阅列表 <span id="comboCount" class="badge">0</span></h2>
+          <div class="head-actions">
+            <button id="openNewComboBtn" type="button" class="sm primary">+ 新建组合</button>
+          </div>
+        </div>
+        <div id="comboNewLinks" class="links"></div>
         <div id="comboList" class="subs"></div>
       </section>
     </div>
   </main>
-  <div class="foot">「订阅」支持 URI/Base64/Clash YAML；「组合订阅」支持手动勾选 + 动态规则筛选，并一键生成多格式订阅链接与二维码。</div>
+  <div class="foot">「订阅」支持 URI/Base64/Clash YAML/sing-box JSON/Surge；「组合订阅」支持手动勾选 + 动态规则 + 改名过滤 + 自定义分流，并一键生成多格式订阅链接与二维码。</div>
+</div>
+
+<!-- 新建 / 编辑订阅弹窗 -->
+<div id="srcModal" class="modal-mask hidden" role="dialog" aria-modal="true" aria-labelledby="srcFormTitle">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="srcFormTitle">新建订阅</h3>
+      <button type="button" id="srcModalClose" class="sm">关闭</button>
+    </div>
+    <div class="modal-body">
+      <label class="field"><span>订阅名称</span>
+        <input id="srcName" class="input" placeholder="例如：主力机场 / 自建节点">
+      </label>
+      <div class="toggle-type">
+        <button id="typeLocal" type="button" class="tab active">本地订阅</button>
+        <button id="typeOnline" type="button" class="tab">在线订阅</button>
+      </div>
+      <textarea id="srcText" class="textarea" placeholder="粘贴节点：vmess:// vless:// trojan:// ss:// hysteria2:// tuic:// anytls:// trusttunnel:// tt:// snell://、base64、Clash YAML、sing-box JSON 或 Surge 配置"></textarea>
+      <input id="srcUrl" class="input hidden" placeholder="https://example.com/sub">
+      <div id="srcPreviewBox" class="preview-box hidden"></div>
+    </div>
+    <div class="row modal-foot">
+      <button id="srcCreate" type="button" class="primary">创建订阅</button>
+      <button id="srcPreview" type="button">预览解析</button>
+      <button id="srcCancel" type="button">取消</button>
+      <span id="srcMsg" class="msg"></span>
+    </div>
+  </div>
+</div>
+
+<!-- 新建 / 编辑组合订阅弹窗 -->
+<div id="comboModal" class="modal-mask hidden" role="dialog" aria-modal="true" aria-labelledby="comboFormTitle">
+  <div class="modal modal-xl">
+    <div class="modal-head">
+      <h3 id="comboFormTitle">新建组合订阅</h3>
+      <button type="button" id="comboModalClose" class="sm">关闭</button>
+    </div>
+    <div class="modal-body">
+      <label class="field"><span>组合订阅名称</span>
+        <input id="comboName" class="input" placeholder="例如：日常主力 / 仅新加坡日本">
+      </label>
+      <p class="picker-hint">从下方订阅中手动勾选节点（可跨多个订阅）：</p>
+      <div class="picker-bar">
+        <input id="pickerSearch" class="input" placeholder="搜索节点名称、地址或协议…">
+        <button id="pickerExpandAll" type="button" class="sm">展开全部</button>
+        <button id="pickerCollapseAll" type="button" class="sm">折叠全部</button>
+      </div>
+      <div id="comboPicker" class="picker"></div>
+      <div class="rules-box">
+        <div class="rules-head">
+          <span>动态筛选规则（可选，订阅源刷新后自动按规则匹配节点）</span>
+          <button type="button" id="addRuleBtn" class="sm">+ 添加筛选规则</button>
+        </div>
+        <div id="comboRulesBox"></div>
+      </div>
+      <div id="comboMissingWarn" class="warn-box hidden">
+        <span id="comboMissingText"></span>
+        <button id="comboCleanMissing" type="button" class="sm">清理失效节点</button>
+      </div>
+      <div class="row combo-opts-row">
+        <label class="check-inline">
+          <input id="comboDedupe" type="checkbox">
+          <span>按协议+地址+端口去重</span>
+        </label>
+        <label class="check-inline">
+          <input id="comboFilterInfo" type="checkbox">
+          <span>过滤信息伪节点</span>
+        </label>
+        <label class="opt-inline">
+          <span>排序</span>
+          <select id="comboSort" class="select-sm">
+            <option value="manual">默认顺序</option>
+            <option value="region">按地区</option>
+            <option value="name">按名称</option>
+          </select>
+        </label>
+        <label class="opt-inline">
+          <span>过期时间（可选）</span>
+          <input id="comboExpires" type="datetime-local" class="input-sm">
+        </label>
+      </div>
+      <details class="adv-details">
+        <summary>高级处理（节点改名 / 自定义分流规则）</summary>
+        <div class="adv-body">
+          <div class="adv-head">
+            <span class="muted">节点重命名规则（按顺序替换，支持正则）</span>
+            <button id="addRenameBtn" type="button" class="sm">+ 添加改名规则</button>
+          </div>
+          <div id="comboRenameList" class="rename-list"></div>
+          <label class="field"><span>自定义分流规则（每行一条 Clash 规则，Clash 原样注入，sing-box 自动转换常见规则）</span>
+            <textarea id="comboCustomRules" class="textarea textarea-sm" placeholder="DOMAIN-SUFFIX,internal.example.com,DIRECT&#10;DOMAIN-KEYWORD,openai,🤖 AI服务&#10;IP-CIDR,1.2.3.4/32,REJECT,no-resolve"></textarea>
+          </label>
+        </div>
+      </details>
+      <div id="comboPreviewBox" class="preview-box hidden"></div>
+    </div>
+    <div class="row modal-foot">
+      <button id="comboCreate" type="button" class="primary">生成组合订阅</button>
+      <button id="comboPreviewBtn" type="button">预览最终节点</button>
+      <button id="comboCancel" type="button">取消</button>
+      <span id="comboSelCount" class="sel-count">已选 0</span>
+      <span id="comboMsg" class="msg"></span>
+    </div>
+  </div>
 </div>
 
 <!-- 修改密码弹窗 -->
@@ -262,12 +309,6 @@ export const UI_HTML = `<!doctype html>
         <span id="backupMsg" class="msg"></span>
       </div>
     </div>
-    <div id="migrateKvSection" class="section-sep hidden">
-      <p class="muted">旧版 KV 数据迁移：已检测到 LEGACY_KV 绑定，可把旧订阅源、组合订阅与遗留链接一次性迁入当前数据库（可重复执行）。</p>
-      <div class="row">
-        <button id="migrateKvBtn" type="button">从旧 KV 迁移</button>
-      </div>
-    </div>
   </div>
 </div>
 
@@ -283,6 +324,18 @@ export const UI_HTML = `<!doctype html>
       <input id="qrUrl" class="link-input" readonly>
       <button type="button" id="qrCopy" class="primary">复制此链接</button>
     </div>
+  </div>
+</div>
+
+<!-- 访问日志弹窗 -->
+<div id="logsModal" class="modal-mask hidden">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="logsTitle">访问日志</h3>
+      <button type="button" id="logsClose" class="sm">关闭</button>
+    </div>
+    <p class="muted">仅展示最近 30 条拉取记录（日志自动保留 7 天）。</p>
+    <div id="logsBody" class="logs-list"></div>
   </div>
 </div>
 

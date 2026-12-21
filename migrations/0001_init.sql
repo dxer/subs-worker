@@ -1,4 +1,4 @@
--- D1 schema v1（与 src/db.ts 中的 SCHEMA_STATEMENTS 保持一致）
+-- D1 schema v3（单用户模型；与 src/db.ts 中的 SCHEMA_STATEMENTS 保持一致）
 -- 说明：Worker 首次访问会自动执行幂等建表，无需手动运行此文件。
 -- 如需用 CLI 管理：npx wrangler d1 migrations apply subs-db --local / --remote
 
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS sources (
   last_fetched_at INTEGER,
   auto_refresh INTEGER NOT NULL DEFAULT 1,
   fail_count INTEGER NOT NULL DEFAULT 0,
+  userinfo TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -66,6 +67,9 @@ CREATE TABLE IF NOT EXISTS combos (
   node_count INTEGER NOT NULL DEFAULT 0,
   missing_count INTEGER NOT NULL DEFAULT 0,
   prefixes_json TEXT,
+  rename_rules_json TEXT,
+  filter_info_nodes INTEGER NOT NULL DEFAULT 0,
+  custom_rules TEXT,
   sort_mode TEXT NOT NULL DEFAULT 'manual',
   access_count INTEGER NOT NULL DEFAULT 0,
   last_accessed_at INTEGER,
@@ -101,11 +105,17 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at);
 
-CREATE TABLE IF NOT EXISTS legacy_subs (
-  id TEXT PRIMARY KEY,
-  nodes_json TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS access_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  combo_id TEXT NOT NULL REFERENCES combos(id) ON DELETE CASCADE,
+  target TEXT NOT NULL,
+  user_agent TEXT,
+  ip TEXT,
+  status INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_access_logs_combo_created ON access_logs(combo_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_access_logs_created ON access_logs(created_at);
 
-INSERT INTO meta (key, value) VALUES ('schema_version', '2')
+INSERT INTO meta (key, value) VALUES ('schema_version', '3')
 ON CONFLICT(key) DO UPDATE SET value = excluded.value;

@@ -1,5 +1,7 @@
 import type { ProxyNode } from "./types";
 import { looksLikeClashYaml, parseClashYaml } from "./clash-parse";
+import { looksLikeSingboxJson, parseSingboxJson } from "./singbox-parse";
+import { looksLikeSurgeConfig, parseSurgeConfig } from "./surge-parse";
 
 /* ----------------------------- 基础工具 ----------------------------- */
 
@@ -722,23 +724,39 @@ export function parseUri(uri: string): ProxyNode | null {
 
 const SCHEME_RE = /^(vmess|vless|trojan|ss|hysteria2|hy2|tuic|anytls|trusttunnel|tt|snell):\/\//i;
 
-/** 解析一段订阅文本（支持 URI 列表、整体 base64 编码，或 Clash YAML/JSON）。 */
+/** 解析一段订阅文本（支持 URI 列表、整体 base64 编码、Clash YAML/JSON、sing-box JSON、Surge 配置）。 */
 export function parseContent(content: string): { nodes: ProxyNode[]; errors: string[] } {
   let text = content.trim();
   if (!text) return { nodes: [], errors: [] };
+
+  if (looksLikeSingboxJson(text)) {
+    const sbRes = parseSingboxJson(text);
+    if (sbRes.nodes.length > 0 || sbRes.errors.length > 0) return sbRes;
+  }
 
   if (looksLikeClashYaml(text)) {
     const clashRes = parseClashYaml(text);
     if (clashRes.nodes.length > 0 || clashRes.errors.length > 0) return clashRes;
   }
 
+  if (looksLikeSurgeConfig(text)) {
+    const surgeRes = parseSurgeConfig(text);
+    if (surgeRes.nodes.length > 0 || surgeRes.errors.length > 0) return surgeRes;
+  }
+
   if (!SCHEME_RE.test(text)) {
     try {
       const decoded = b64decode(text);
       if (SCHEME_RE.test(decoded)) text = decoded;
-      else if (looksLikeClashYaml(decoded)) {
+      else if (looksLikeSingboxJson(decoded)) {
+        const sbRes = parseSingboxJson(decoded);
+        if (sbRes.nodes.length > 0 || sbRes.errors.length > 0) return sbRes;
+      } else if (looksLikeClashYaml(decoded)) {
         const clashRes = parseClashYaml(decoded);
         if (clashRes.nodes.length > 0 || clashRes.errors.length > 0) return clashRes;
+      } else if (looksLikeSurgeConfig(decoded)) {
+        const surgeRes = parseSurgeConfig(decoded);
+        if (surgeRes.nodes.length > 0 || surgeRes.errors.length > 0) return surgeRes;
       }
     } catch {
       /* 不是 base64，按原文处理 */

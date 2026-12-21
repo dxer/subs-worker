@@ -6,6 +6,7 @@ export const UI_CLIENT_JS = `(function(){
   var COMBOS = [];
   var SEL = {};
   var RULES = [];
+  var RENAME_RULES = [];
   var PREFIXES = {};
   var EXPANDED_GROUPS = {};
   var GROUP_LIMITS = {};
@@ -21,7 +22,6 @@ export const UI_CLIENT_JS = `(function(){
   var PICKER_SEARCH_TIMER = null;
   var SRC_QUERY = '';
   var SRC_FILTER_TYPE = 'all';
-  var LEGACY_KV_BOUND = false;
   var NEW_LINK_COMBO_ID = null;
   var CONFIRM_RESOLVE = null;
   var ALL_PROTOCOLS = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'tuic', 'anytls', 'trusttunnel', 'snell'];
@@ -32,7 +32,8 @@ export const UI_CLIENT_JS = `(function(){
     { key: 'clash', label: 'Clash' },
     { key: 'clashProvider', label: 'Clash Provider' },
     { key: 'singbox', label: 'sing-box' },
-    { key: 'singboxNoTun', label: 'sing-box (无 TUN)' }
+    { key: 'singboxNoTun', label: 'sing-box (无 TUN)' },
+    { key: 'singboxOutbounds', label: 'sing-box (仅 outbounds)' }
   ];
   var PREF_FORMAT = 'base64';
   var LINK_OPTS = { rules: 'full', mirror: 'jsdelivr', groups: 'default', adblock: false };
@@ -98,6 +99,7 @@ export const UI_CLIENT_JS = `(function(){
     okBtn.textContent = opts.okText || '确定';
     okBtn.className = opts.danger ? 'danger' : 'primary';
     modal.classList.remove('hidden');
+    syncBodyScrollLock();
     if(CONFIRM_RESOLVE){ CONFIRM_RESOLVE(false); CONFIRM_RESOLVE = null; }
     return new Promise(function(resolve){
       CONFIRM_RESOLVE = resolve;
@@ -106,6 +108,7 @@ export const UI_CLIENT_JS = `(function(){
   function closeConfirm(result){
     var modal = $('confirmModal');
     if(modal) modal.classList.add('hidden');
+    syncBodyScrollLock();
     if(CONFIRM_RESOLVE){
       var fn = CONFIRM_RESOLVE;
       CONFIRM_RESOLVE = null;
@@ -115,21 +118,77 @@ export const UI_CLIENT_JS = `(function(){
   $('confirmCancelBtn').addEventListener('click', function(){ closeConfirm(false); });
   $('confirmOkBtn').addEventListener('click', function(){ closeConfirm(true); });
 
-  ['passModal', 'backupModal', 'qrModal', 'confirmModal'].forEach(function(id){
+  function syncBodyScrollLock(){
+    var ids = ['srcModal', 'comboModal', 'passModal', 'backupModal', 'qrModal', 'logsModal', 'confirmModal'];
+    var anyOpen = ids.some(function(id){
+      var m = $(id);
+      return m && !m.classList.contains('hidden');
+    });
+    document.body.classList.toggle('modal-open', anyOpen);
+  }
+  function openModalEl(id){
+    var m = $(id);
+    if(!m) return;
+    m.classList.remove('hidden');
+    syncBodyScrollLock();
+  }
+  function hideModalEl(id){
+    var m = $(id);
+    if(!m) return;
+    m.classList.add('hidden');
+    syncBodyScrollLock();
+  }
+  function openSrcModal(){
+    openModalEl('srcModal');
+    setTimeout(function(){ if($('srcName') && $('srcName').focus) $('srcName').focus(); }, 30);
+  }
+  function closeSrcModal(force){
+    if(!force && DIRTY_SOURCE){
+      showConfirm('有未保存的订阅修改，确定关闭并放弃修改？', { danger: true, okText: '放弃并关闭' })
+        .then(function(ok){ if(ok){ resetSourceEdit(); hideModalEl('srcModal'); } });
+      return;
+    }
+    resetSourceEdit();
+    hideModalEl('srcModal');
+  }
+  function openComboModal(){
+    openModalEl('comboModal');
+    prefetchNeededForPicker();
+    renderPicker();
+    renderRules();
+    renderRenameRules();
+    setTimeout(function(){ if($('comboName') && $('comboName').focus) $('comboName').focus(); }, 30);
+  }
+  function closeComboModal(force){
+    if(!force && DIRTY_COMBO){
+      showConfirm('有未保存的组合订阅修改，确定关闭并放弃修改？', { danger: true, okText: '放弃并关闭' })
+        .then(function(ok){ if(ok){ resetComboEdit(); hideModalEl('comboModal'); } });
+      return;
+    }
+    resetComboEdit();
+    hideModalEl('comboModal');
+  }
+
+  ['srcModal', 'comboModal', 'passModal', 'backupModal', 'qrModal', 'logsModal', 'confirmModal'].forEach(function(id){
     var mask = $(id);
     if(!mask) return;
     mask.addEventListener('click', function(e){
       if(e.target !== mask) return;
-      if(id === 'confirmModal') closeConfirm(false);
-      else mask.classList.add('hidden');
+      if(id === 'confirmModal'){ closeConfirm(false); syncBodyScrollLock(); }
+      else if(id === 'srcModal') closeSrcModal(false);
+      else if(id === 'comboModal') closeComboModal(false);
+      else hideModalEl(id);
     });
   });
   document.addEventListener('keydown', function(e){
     if(e.key !== 'Escape') return;
-    if(!$('confirmModal').classList.contains('hidden')){ closeConfirm(false); return; }
-    if(!$('qrModal').classList.contains('hidden')){ $('qrModal').classList.add('hidden'); return; }
-    if(!$('backupModal').classList.contains('hidden')){ $('backupModal').classList.add('hidden'); return; }
-    if(!$('passModal').classList.contains('hidden')){ $('passModal').classList.add('hidden'); return; }
+    if(!$('confirmModal').classList.contains('hidden')){ closeConfirm(false); syncBodyScrollLock(); return; }
+    if(!$('logsModal').classList.contains('hidden')){ hideModalEl('logsModal'); return; }
+    if(!$('qrModal').classList.contains('hidden')){ hideModalEl('qrModal'); return; }
+    if(!$('backupModal').classList.contains('hidden')){ hideModalEl('backupModal'); return; }
+    if(!$('passModal').classList.contains('hidden')){ hideModalEl('passModal'); return; }
+    if(!$('comboModal').classList.contains('hidden')){ closeComboModal(false); return; }
+    if(!$('srcModal').classList.contains('hidden')){ closeSrcModal(false); return; }
   });
 
   function countByProtocol(nodes){
@@ -354,7 +413,7 @@ export const UI_CLIENT_JS = `(function(){
     msg.textContent = editing ? '保存中…' : '创建中…'; msg.className = 'msg';
     api(path, { method: method, body: JSON.stringify(body) }).then(function(d){
       msg.textContent = editing ? '已保存' : '创建成功'; msg.className = 'msg ok';
-      resetSourceEdit();
+      closeSrcModal(true);
       upsertSource(d);
       loadCombos();
       showToast(editing ? '订阅已保存' : '订阅创建成功', 'ok');
@@ -362,7 +421,13 @@ export const UI_CLIENT_JS = `(function(){
       .finally(function(){ btn.disabled = false; });
   }
   $('srcCreate').addEventListener('click', createSource);
-  $('srcCancel').addEventListener('click', function(){ resetSourceEdit(); });
+  $('srcCancel').addEventListener('click', function(){ closeSrcModal(false); });
+  $('srcModalClose').addEventListener('click', function(){ closeSrcModal(false); });
+  $('openNewSrcBtn').addEventListener('click', function(){
+    resetSourceEdit();
+    $('srcMsg').textContent = ''; $('srcMsg').className = 'msg';
+    openSrcModal();
+  });
 
   $('srcPreview').addEventListener('click', function(){
     var msg = $('srcMsg');
@@ -426,19 +491,16 @@ export const UI_CLIENT_JS = `(function(){
       }
       $('srcFormTitle').textContent = '编辑订阅';
       $('srcCreate').textContent = '保存修改';
-      $('srcCancel').classList.remove('hidden');
       $('srcPreviewBox').classList.add('hidden');
-      $('srcFormCard').classList.add('editing');
       msg.textContent = ''; msg.className = 'msg';
-      setTab('subs', true);
-      if($('srcName') && $('srcName').scrollIntoView) $('srcName').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      openSrcModal();
     };
     if(s.type === 'online' || SOURCE_NODES[s.id]){
       finish(SOURCE_NODES[s.id] || []);
     } else {
-      msg.textContent = '加载节点中…'; msg.className = 'msg';
+      showToast('正在加载节点…');
       ensureSourceNodes(s.id).then(finish).catch(function(e){
-        msg.textContent = e.message; msg.className = 'msg err';
+        showToast(e.message, 'err');
       });
     }
   }
@@ -451,9 +513,8 @@ export const UI_CLIENT_JS = `(function(){
     $('srcUrl').value = '';
     $('srcFormTitle').textContent = '新建订阅';
     $('srcCreate').textContent = '创建订阅';
-    $('srcCancel').classList.add('hidden');
     $('srcPreviewBox').classList.add('hidden');
-    $('srcFormCard').classList.remove('editing');
+    $('srcMsg').textContent = ''; $('srcMsg').className = 'msg';
     setSrcType('local');
   }
 
@@ -619,6 +680,10 @@ export const UI_CLIENT_JS = `(function(){
         var urlEl = el('div', 'sub-url', s.url);
         urlEl.title = s.url;
         card.appendChild(urlEl);
+      }
+      if(s.userinfo){
+        var uiText = formatUserinfo(s.userinfo);
+        if(uiText) card.appendChild(el('div', 'sub-userinfo', uiText));
       }
       if(s.lastError){ card.appendChild(el('div', 'err-text', '上次刷新失败：' + s.lastError)); }
 
@@ -1061,8 +1126,85 @@ export const UI_CLIENT_JS = `(function(){
     $('comboSelCount').textContent = '已选 ' + selectedCount();
   }
 
+  function formatUserinfo(raw){
+    if(!raw) return '';
+    var map = {};
+    String(raw).split(';').forEach(function(part){
+      var kv = part.trim().split('=');
+      if(kv.length === 2) map[kv[0].trim().toLowerCase()] = Number(kv[1]);
+    });
+    var fmtBytes = function(n){
+      if(!isFinite(n) || n <= 0) return '0 B';
+      var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      var i = 0;
+      while(n >= 1024 && i < units.length - 1){ n /= 1024; i++; }
+      return n.toFixed(i >= 3 ? 2 : 1) + ' ' + units[i];
+    };
+    var pieces = [];
+    if(isFinite(map.total) && map.total > 0){
+      var used = (isFinite(map.upload) ? map.upload : 0) + (isFinite(map.download) ? map.download : 0);
+      pieces.push('流量 ' + fmtBytes(used) + ' / ' + fmtBytes(map.total));
+    }
+    if(isFinite(map.expire) && map.expire > 0){
+      pieces.push('到期 ' + new Date(map.expire * 1000).toLocaleDateString('zh-CN'));
+    }
+    return pieces.join(' · ');
+  }
+
+  function renderRenameRules(){
+    var box = $('comboRenameList');
+    if(!box) return;
+    box.innerHTML = '';
+    if(!RENAME_RULES.length){
+      box.appendChild(el('div', 'muted', '暂无改名规则'));
+      return;
+    }
+    RENAME_RULES.forEach(function(r, idx){
+      var row = el('div', 'rename-row');
+      var fIn = document.createElement('input');
+      fIn.className = 'input-sm';
+      fIn.placeholder = '查找文本或正则';
+      fIn.value = r.find || '';
+      fIn.addEventListener('input', function(){ r.find = fIn.value; DIRTY_COMBO = true; });
+      var rIn = document.createElement('input');
+      rIn.className = 'input-sm';
+      rIn.placeholder = '替换为（可留空）';
+      rIn.value = r.replace || '';
+      rIn.addEventListener('input', function(){ r.replace = rIn.value; DIRTY_COMBO = true; });
+      var reWrap = document.createElement('label');
+      reWrap.className = 'check-inline';
+      var reChk = document.createElement('input');
+      reChk.type = 'checkbox';
+      reChk.checked = Boolean(r.regex);
+      reChk.addEventListener('change', function(){ r.regex = reChk.checked; DIRTY_COMBO = true; });
+      reWrap.appendChild(reChk);
+      reWrap.appendChild(el('span', null, '正则'));
+      var del = el('button', 'sm danger', '删');
+      del.type = 'button';
+      del.addEventListener('click', function(){
+        RENAME_RULES.splice(idx, 1);
+        DIRTY_COMBO = true;
+        renderRenameRules();
+      });
+      row.appendChild(fIn);
+      row.appendChild(rIn);
+      row.appendChild(reWrap);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  }
+  if($('addRenameBtn')){
+    $('addRenameBtn').addEventListener('click', function(){
+      RENAME_RULES.push({ find: '', replace: '', regex: false });
+      DIRTY_COMBO = true;
+      renderRenameRules();
+    });
+  }
+
   $('comboName').addEventListener('input', function(){ DIRTY_COMBO = true; });
   $('comboDedupe').addEventListener('change', function(){ DIRTY_COMBO = true; });
+  $('comboFilterInfo').addEventListener('change', function(){ DIRTY_COMBO = true; });
+  $('comboCustomRules').addEventListener('input', function(){ DIRTY_COMBO = true; });
   $('comboSort').addEventListener('change', function(){ DIRTY_COMBO = true; });
   $('comboExpires').addEventListener('input', function(){ DIRTY_COMBO = true; });
 
@@ -1249,6 +1391,9 @@ export const UI_CLIENT_JS = `(function(){
     if(btn.disabled) return;
     var name = $('comboName').value.trim();
     var dedupe = $('comboDedupe').checked;
+    var filterInfoNodes = $('comboFilterInfo').checked;
+    var customRules = $('comboCustomRules').value;
+    var renameRules = RENAME_RULES.filter(function(r){ return r && r.find; });
     var sortMode = $('comboSort').value || 'manual';
     var expRaw = $('comboExpires').value;
     var expiresAt = expRaw ? new Date(expRaw).getTime() : null;
@@ -1266,6 +1411,9 @@ export const UI_CLIENT_JS = `(function(){
         items: items,
         rules: rules,
         dedupe: dedupe,
+        filterInfoNodes: filterInfoNodes,
+        renameRules: renameRules,
+        customRules: customRules,
         prefixes: PREFIXES,
         sortMode: sortMode,
         expiresAt: expiresAt
@@ -1276,16 +1424,20 @@ export const UI_CLIENT_JS = `(function(){
       NEW_LINK_COMBO_ID = d.id;
       box.appendChild(el('div', 'links-title', '组合订阅「' + d.name + '」' + (editing ? '已更新' : '已生成') + '（' + d.nodeCount + ' 个节点）'));
       box.appendChild(makeLinkPicker(d));
-      resetComboEdit();
-      msg.textContent = editing ? '已保存' : '已生成';
-      msg.className = 'msg ok';
+      closeComboModal(true);
       syncCombo(d);
       showToast(editing ? '组合订阅已更新' : '组合订阅已生成', 'ok');
     }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; })
       .finally(function(){ btn.disabled = false; });
   }
   $('comboCreate').addEventListener('click', createCombo);
-  $('comboCancel').addEventListener('click', function(){ resetComboEdit(); });
+  $('comboCancel').addEventListener('click', function(){ closeComboModal(false); });
+  $('comboModalClose').addEventListener('click', function(){ closeComboModal(false); });
+  $('openNewComboBtn').addEventListener('click', function(){
+    resetComboEdit();
+    $('comboMsg').textContent = ''; $('comboMsg').className = 'msg';
+    openComboModal();
+  });
 
   function toDatetimeLocal(ts){
     if(!ts) return '';
@@ -1300,6 +1452,11 @@ export const UI_CLIENT_JS = `(function(){
     DIRTY_COMBO = false;
     $('comboName').value = c.name || '';
     $('comboDedupe').checked = Boolean(c.dedupe);
+    $('comboFilterInfo').checked = Boolean(c.filterInfoNodes);
+    $('comboCustomRules').value = c.customRules || '';
+    RENAME_RULES = (c.renameRules || []).map(function(r){
+      return { find: r.find || '', replace: r.replace || '', regex: Boolean(r.regex) };
+    });
     $('comboSort').value = c.sortMode || 'manual';
     $('comboExpires').value = toDatetimeLocal(c.expiresAt);
     PREFIXES = Object.assign({}, c.prefixes || {});
@@ -1320,14 +1477,8 @@ export const UI_CLIENT_JS = `(function(){
     });
     $('comboFormTitle').textContent = '编辑组合订阅';
     $('comboCreate').textContent = '保存修改';
-    $('comboCancel').classList.remove('hidden');
-    $('comboFormCard').classList.add('editing');
     $('comboMsg').textContent = ''; $('comboMsg').className = 'msg';
-    setTab('combos', true);
-    prefetchNeededForPicker();
-    renderPicker();
-    renderRules();
-    if($('comboName') && $('comboName').scrollIntoView) $('comboName').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    openComboModal();
   }
 
   function resetComboEdit(){
@@ -1335,18 +1486,21 @@ export const UI_CLIENT_JS = `(function(){
     DIRTY_COMBO = false;
     SEL = {};
     RULES = [];
+    RENAME_RULES = [];
     PREFIXES = {};
     $('comboName').value = '';
     $('comboDedupe').checked = false;
+    $('comboFilterInfo').checked = false;
+    $('comboCustomRules').value = '';
     $('comboSort').value = 'manual';
     $('comboExpires').value = '';
     $('comboFormTitle').textContent = '新建组合订阅';
     $('comboCreate').textContent = '生成组合订阅';
-    $('comboCancel').classList.add('hidden');
     $('comboPreviewBox').classList.add('hidden');
-    $('comboFormCard').classList.remove('editing');
+    $('comboMsg').textContent = ''; $('comboMsg').className = 'msg';
     renderPicker();
     renderRules();
+    renderRenameRules();
   }
 
   function loadCombos(){
@@ -1386,6 +1540,9 @@ export const UI_CLIENT_JS = `(function(){
       }
       if(c.rules && c.rules.length) head.appendChild(el('span', 'badge', '规则 ×' + c.rules.length));
       if(c.dedupe) head.appendChild(el('span', 'badge', '已去重'));
+      if(c.filterInfoNodes) head.appendChild(el('span', 'badge', '已滤伪节点'));
+      if(c.renameRules && c.renameRules.length) head.appendChild(el('span', 'badge', '改名 ×' + c.renameRules.length));
+      if(c.customRules) head.appendChild(el('span', 'badge', '自定义规则'));
       if(c.sortMode === 'region') head.appendChild(el('span', 'badge', '地区排序'));
       else if(c.sortMode === 'name') head.appendChild(el('span', 'badge', '名称排序'));
       if(c.missingCount > 0){
@@ -1406,6 +1563,10 @@ export const UI_CLIENT_JS = `(function(){
       var tog = el('button', 'sm', c.enabled === false ? '启用' : '暂停');
       tog.addEventListener('click', function(){ toggleCombo(c); });
       btns.appendChild(tog);
+
+      var logsBtn = el('button', 'sm', '日志');
+      logsBtn.addEventListener('click', function(){ openLogsModal(c); });
+      btns.appendChild(logsBtn);
 
       var rot = el('button', 'sm', '重置链接');
       rot.addEventListener('click', function(){
@@ -1472,6 +1633,39 @@ export const UI_CLIENT_JS = `(function(){
     }).catch(function(e){ showToast(e.message, 'err'); });
   }
 
+  /* ----------------------------- 访问日志弹窗 ----------------------------- */
+
+  function openLogsModal(combo){
+    $('logsTitle').textContent = '访问日志 · ' + (combo.name || combo.id);
+    var body = $('logsBody');
+    body.innerHTML = '';
+    body.appendChild(el('div', 'muted', '加载中…'));
+    $('logsModal').classList.remove('hidden');
+    syncBodyScrollLock();
+    api('/api/combos/' + combo.id + '/logs').then(function(list){
+      body.innerHTML = '';
+      if(!list || !list.length){
+        body.appendChild(el('div', 'muted', '暂无访问记录'));
+        return;
+      }
+      list.forEach(function(item){
+        var row = el('div', 'log-row');
+        row.appendChild(el('span', 'badge', item.target || 'base64'));
+        row.appendChild(el('span', item.status === 304 ? 'badge' : 'badge ok', String(item.status || 200)));
+        row.appendChild(el('span', 'muted', new Date(item.createdAt).toLocaleString('zh-CN')));
+        if(item.ip) row.appendChild(el('span', 'muted', item.ip));
+        var uaEl = el('span', 'log-ua', item.userAgent || '-');
+        if(item.userAgent) uaEl.title = item.userAgent;
+        row.appendChild(uaEl);
+        body.appendChild(row);
+      });
+    }).catch(function(e){
+      body.innerHTML = '';
+      body.appendChild(el('div', 'err-text', (e && e.message) || '加载失败'));
+    });
+  }
+  $('logsClose').addEventListener('click', function(){ hideModalEl('logsModal'); });
+
   /* ----------------------------- 二维码弹窗 ----------------------------- */
 
   function openQrModal(title, url){
@@ -1483,12 +1677,12 @@ export const UI_CLIENT_JS = `(function(){
       $('qrImg').src = 'data:image/svg+xml;base64,' + btoa(bin);
       $('qrTitle').textContent = title || '订阅二维码';
       $('qrUrl').value = url;
-      $('qrModal').classList.remove('hidden');
+      openModalEl('qrModal');
     } catch(e) {
       showToast((e && e.message) || '生成二维码失败', 'err');
     }
   }
-  $('qrClose').addEventListener('click', function(){ $('qrModal').classList.add('hidden'); });
+  $('qrClose').addEventListener('click', function(){ hideModalEl('qrModal'); });
   $('qrCopy').addEventListener('click', function(){
     var url = $('qrUrl').value;
     if(url) copyText(url, $('qrCopy'));
@@ -1502,9 +1696,9 @@ export const UI_CLIENT_JS = `(function(){
     $('newPass').value = '';
     $('newPass2').value = '';
     $('passMsg').textContent = '';
-    $('passModal').classList.remove('hidden');
+    openModalEl('passModal');
   });
-  $('passClose').addEventListener('click', function(){ $('passModal').classList.add('hidden'); });
+  $('passClose').addEventListener('click', function(){ hideModalEl('passModal'); });
   $('passForm').addEventListener('submit', function(e){
     e.preventDefault();
     var msg = $('passMsg');
@@ -1524,7 +1718,7 @@ export const UI_CLIENT_JS = `(function(){
       CURRENT_USER = (d && d.user) || username;
       $('who').textContent = CURRENT_USER;
       msg.textContent = '修改成功'; msg.className = 'msg ok';
-      setTimeout(function(){ $('passModal').classList.add('hidden'); }, 800);
+      setTimeout(function(){ hideModalEl('passModal'); }, 800);
     }).catch(function(err){
       msg.textContent = err.message; msg.className = 'msg err';
     });
@@ -1535,9 +1729,9 @@ export const UI_CLIENT_JS = `(function(){
   $('backupBtn').addEventListener('click', function(){
     $('backupMsg').textContent = '';
     $('importFile').value = '';
-    $('backupModal').classList.remove('hidden');
+    openModalEl('backupModal');
   });
-  $('backupClose').addEventListener('click', function(){ $('backupModal').classList.add('hidden'); });
+  $('backupClose').addEventListener('click', function(){ hideModalEl('backupModal'); });
 
   $('exportBtn').addEventListener('click', function(){
     var msg = $('backupMsg');
@@ -1554,26 +1748,6 @@ export const UI_CLIENT_JS = `(function(){
       URL.revokeObjectURL(url);
       msg.textContent = '导出成功'; msg.className = 'msg ok';
     }).catch(function(e){ msg.textContent = e.message; msg.className = 'msg err'; });
-  });
-
-  $('migrateKvBtn').addEventListener('click', function(){
-    var msg = $('backupMsg');
-    showConfirm('确认把旧 KV 中的订阅源、组合订阅与遗留链接迁移到当前数据库？', { okText: '开始迁移' })
-      .then(function(ok){
-        if(!ok) return;
-        msg.textContent = '迁移中…'; msg.className = 'msg';
-        api('/api/migrate-kv', { method: 'POST' }).then(function(res){
-          SOURCE_NODES = {};
-          SEL = {};
-          loadSources();
-          loadCombos();
-          msg.textContent = '迁移完成：' + res.sources + ' 个订阅，' + res.combos + ' 个组合，' + res.legacySubs + ' 个旧链接';
-          msg.className = 'msg ok';
-        }).catch(function(e){
-          msg.textContent = (e && e.message) || '迁移失败';
-          msg.className = 'msg err';
-        });
-      });
   });
 
   $('importBtn').addEventListener('click', function(){
@@ -1639,8 +1813,6 @@ export const UI_CLIENT_JS = `(function(){
   }
 
   api('/api/session').then(function(d){
-    LEGACY_KV_BOUND = Boolean(d && d.legacyKvBound);
-    if($('migrateKvSection')) $('migrateKvSection').classList.toggle('hidden', !LEGACY_KV_BOUND);
     if(d && d.needsSetup) showSetup(Boolean(d.requiresSetupToken));
     else if(d && d.authenticated) showApp(d.user);
     else showLogin();

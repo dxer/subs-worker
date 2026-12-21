@@ -1,9 +1,9 @@
 import type { Env } from "./types";
 
-export const SCHEMA_VERSION = "2";
+export const SCHEMA_VERSION = "3";
 
 /**
- * D1 schema（与 migrations/0001_init.sql 保持一致）。
+ * D1 schema（单用户模型；与 migrations/0001_init.sql + 0002 + 0003 保持一致）。
  * Worker 首次访问会自动执行这些幂等 DDL，控制台粘贴部署无需手动跑迁移。
  */
 export const SCHEMA_STATEMENTS: string[] = [
@@ -38,6 +38,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     last_fetched_at INTEGER,
     auto_refresh INTEGER NOT NULL DEFAULT 1,
     fail_count INTEGER NOT NULL DEFAULT 0,
+    userinfo TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -66,6 +67,9 @@ export const SCHEMA_STATEMENTS: string[] = [
     node_count INTEGER NOT NULL DEFAULT 0,
     missing_count INTEGER NOT NULL DEFAULT 0,
     prefixes_json TEXT,
+    rename_rules_json TEXT,
+    filter_info_nodes INTEGER NOT NULL DEFAULT 0,
+    custom_rules TEXT,
     sort_mode TEXT NOT NULL DEFAULT 'manual',
     access_count INTEGER NOT NULL DEFAULT 0,
     last_accessed_at INTEGER,
@@ -98,11 +102,18 @@ export const SCHEMA_STATEMENTS: string[] = [
     reset_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)`,
-  `CREATE TABLE IF NOT EXISTS legacy_subs (
-    id TEXT PRIMARY KEY,
-    nodes_json TEXT NOT NULL,
+  `CREATE TABLE IF NOT EXISTS access_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    combo_id TEXT NOT NULL REFERENCES combos(id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    user_agent TEXT,
+    ip TEXT,
+    status INTEGER NOT NULL,
     created_at INTEGER NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_access_logs_combo_created ON access_logs(combo_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_access_logs_created ON access_logs(created_at)`,
+  `DROP TABLE IF EXISTS legacy_subs`,
 ];
 
 const readyByDb = new WeakMap<object, Promise<void>>();
@@ -124,6 +135,10 @@ const UPGRADE_ALTERS: string[] = [
   "ALTER TABLE combos ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE combos ADD COLUMN last_accessed_at INTEGER",
   "ALTER TABLE combos ADD COLUMN expires_at INTEGER",
+  "ALTER TABLE sources ADD COLUMN userinfo TEXT",
+  "ALTER TABLE combos ADD COLUMN rename_rules_json TEXT",
+  "ALTER TABLE combos ADD COLUMN filter_info_nodes INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE combos ADD COLUMN custom_rules TEXT",
 ];
 
 async function initSchema(db: D1Database): Promise<void> {

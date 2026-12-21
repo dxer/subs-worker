@@ -55,7 +55,7 @@ async function hashPassword(password: string, salt: Uint8Array, iterations: numb
   return bytesToB64(new Uint8Array(bits));
 }
 
-/* ----------------------------- 凭据（存 D1 users 表） ----------------------------- */
+/* ----------------------------- 单用户凭据（存 D1 users 表） ----------------------------- */
 
 interface UserRow {
   id: number;

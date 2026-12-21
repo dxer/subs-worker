@@ -94,11 +94,20 @@ export interface ProxyNode {
   snellMode?: string; // v6 sing-box traffic shaping mode
 }
 
-export interface SubRecord {
-  id: string;
-  name: string;
+export interface RenameRule {
+  find: string;
+  replace: string;
+  regex?: boolean;
+}
+
+export interface AccessLogEntry {
+  id: number;
+  comboId: string;
+  target: string;
+  userAgent?: string;
+  ip?: string;
+  status: number;
   createdAt: number;
-  nodes: ProxyNode[];
 }
 
 export type SourceType = "local" | "online";
@@ -117,6 +126,7 @@ export interface SourceRecord {
   lastError?: string;
   autoRefresh?: boolean;
   failCount?: number;
+  userinfo?: string;
 }
 
 /** 订阅源列表摘要（不含节点明细，节点按需拉取）。 */
@@ -132,6 +142,7 @@ export interface SourceSummary {
   lastError?: string;
   autoRefresh?: boolean;
   failCount?: number;
+  userinfo?: string;
 }
 
 /** 组合订阅中的一项：某个订阅源里选中的节点链接。 */
@@ -162,6 +173,9 @@ export interface ComboRecord {
   nodeCount?: number;
   missingCount?: number;
   prefixes?: Record<string, string>;
+  renameRules?: RenameRule[];
+  filterInfoNodes?: boolean;
+  customRules?: string;
   sortMode?: ComboSortMode;
   accessCount?: number;
   lastAccessedAt?: number;
@@ -179,7 +193,5 @@ export interface BackupPayload {
 
 export interface Env {
   SUBS: D1Database;
-  /** 可选：仅用于从旧版 KV 数据一次性迁移。 */
-  LEGACY_KV?: KVNamespace;
   SETUP_TOKEN?: string;
 }
